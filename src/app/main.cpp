@@ -141,7 +141,9 @@ public:
         }
         switch (message) {
             case kAudioStatus:
+                // A permission change raises no device notification, so poll for both.
                 if (engine.status() == audio::Status::Failed) ScheduleRestart(2000);
+                if (engine.status() == audio::Status::MicDenied) ScheduleRestart(5000);
                 if (window) window->Refresh();
                 return 0;
             case kDevicesChanged: ScheduleRestart(500); return 0;

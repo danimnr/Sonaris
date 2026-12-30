@@ -43,7 +43,7 @@ Name: "{autodesktop}\Sonaris"; Filename: "{app}\Sonaris.exe"; Tasks: desktopicon
 Name: "{commonstartup}\Sonaris"; Filename: "{app}\Sonaris.exe"; Parameters: "--tray"; Tasks: startup
 
 [Run]
-Filename: "{app}\Sonaris.exe"; Description: "{cm:LaunchProgram,Sonaris}"; Flags: postinstall nowait runasoriginaluser skipifsilent; Check: not CableInstalledNow
+Filename: "{app}\Sonaris.exe"; Description: "{cm:LaunchProgram,Sonaris}"; Flags: postinstall nowait runasoriginaluser skipifsilent; Check: CanLaunch
 
 [UninstallRun]
 Filename: "{app}\Sonaris.exe"; Parameters: "--quit"; RunOnceId: "QuitSonaris"
@@ -51,6 +51,12 @@ Filename: "{app}\Sonaris.exe"; Parameters: "--quit"; RunOnceId: "QuitSonaris"
 [Code]
 var
   CableInstalledNow: Boolean;
+
+{ A freshly installed cable needs a restart, so do not launch yet. }
+function CanLaunch(): Boolean;
+begin
+  Result := not CableInstalledNow;
+end;
 
 function InitializeSetup(): Boolean;
 begin

@@ -690,7 +690,15 @@ struct Window::Impl {
             focusRing.visual.Opacity(0);
             return;
         }
-        const Rect r = items()[focused].hit;
+        Rect r = items()[focused].hit;
+        if (page == Page::Home && r.w == kCardW) {
+            // Follow the magnified card: Magnify() has already chosen its scale.
+            for (const Card& card : cards)
+                if (card.rect.x == r.x && card.rect.y == r.y) {
+                    const float dx = r.w * (card.scale - 1) / 2, dy = r.h * (card.scale - 1) / 2;
+                    r = {r.x - dx, r.y - dy, r.w + 2 * dx, r.h + 2 * dy};
+                }
+        }
         focusRing.visual.Opacity(1);
         gfx.Move(focusRing.geometry, L"Offset", float2{r.x - 2, r.y - 2}, 160);
         gfx.Move(focusRing.geometry, L"Size", float2{r.w + 4, r.h + 4}, 160);
@@ -701,12 +709,12 @@ struct Window::Impl {
         if (!count) return;
         keyboard = true;
         focused = focused < 0 ? (direction > 0 ? 0 : count - 1) : (focused + direction + count) % count;
-        ShowFocus();
         if (page == Page::Home) {
             const Rect r = items()[focused].hit;
             if (r.w == kCardW) Magnify(r.x + r.w / 2, r.y + r.h / 2);
             else Magnify(-1, -1);
         }
+        ShowFocus();
     }
 
     void Key(WPARAM key) {
