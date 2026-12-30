@@ -30,12 +30,14 @@ struct Live {
 
 struct OutputStats {
     std::atomic<uint32_t> rate{0}, channels{0}, period{0}, buffer{0}, queued{0}, underruns{0}, overruns{0};
+    std::atomic<uint32_t> deviceDelayUs{0};  // written but not yet played, from the device clock
     std::atomic<uint64_t> frames{0};
 };
 
 struct Stats {
     std::atomic<uint32_t> captureRate{0}, captureChannels{0}, capturePeriod{0}, captureBuffer{0}, glitches{0};
     std::atomic<uint64_t> captured{0};
+    std::atomic<uint32_t> captureDelayUs{0};  // age of a packet when we read it, from its timestamp
     std::atomic<bool> lowLatency{false}, raw{false};
     OutputStats monitor, cable;
 };

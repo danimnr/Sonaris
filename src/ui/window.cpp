@@ -820,9 +820,9 @@ struct Window::Impl {
         Panel(overlay.visual, {24, 68, 672, 300});
         for (int i = 0; i < 8; ++i) info[i] = MakeCaption(overlay.visual, {48, 82 + i * 34.f, 624, 26});
         Add(overlay.visual, Label({48, 384, 624, 22},
-                                  L"La estimación suma búferes de software; no está medida y no incluye conversores,",
+                                  L"Según las marcas de tiempo de Windows. No está medida: faltan conversores,",
                                   Font::Caption, theme.muted));
-        Add(overlay.visual, Label({48, 406, 624, 22}, L"USB, Bluetooth ni el procesado del propio dispositivo.",
+        Add(overlay.visual, Label({48, 406, 624, 22}, L"radio inalámbrica y el procesado del propio dispositivo.",
                                   Font::Caption, theme.muted));
         UpdateInfo();
         SetTimer(hwnd, kInfoTimer, 500, nullptr);
@@ -856,9 +856,9 @@ struct Window::Impl {
             output(line[2], line[3], L"Auriculares", host.engine.monitorState(), s.monitor);
             output(line[4], line[5], L"VB-CABLE", host.engine.cableState(), s.cable);
             if (host.engine.monitorState() == audio::OutputState::Running)
-                swprintf_s(line[6], L"Latencia estimada del monitor: unos %.0f ms",
-                           ms(s.capturePeriod, rate) + ms(s.monitor.queued, s.monitor.rate) +
-                               ms(s.monitor.period, s.monitor.rate));
+                swprintf_s(line[6], L"Latencia del monitor en Windows: al menos %.0f ms (captura %.0f + salida %.0f)",
+                           (s.captureDelayUs + s.monitor.deviceDelayUs) / 1000.0, s.captureDelayUs / 1000.0,
+                           s.monitor.deviceDelayUs / 1000.0);
         }
         for (int i = 0; i < 8; ++i) SetCaption(info[i], line[i], theme.text);
     }

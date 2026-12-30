@@ -55,11 +55,11 @@ Compilación Release, un solo equipo (micrófono y cascos USB Logitech G733, sin
 
 Las cifras de CPU son tan bajas que la diferencia entre modos queda dentro del error de medida. Sin VB-CABLE, los modos con modulador no incluyen la salida al cable. La interfaz abierta suma memoria.
 
-**La latencia real no está medida** (requiere un cable de bucle). La pantalla «Información de audio» muestra una estimación de los búferes de software.
+**La latencia total no está medida** (requiere un cable de bucle). Según las marcas de tiempo de WASAPI, en el equipo de prueba Windows retiene unos 42 ms (10 de captura y 32 de salida), sin contar la radio inalámbrica.
 
 ## Limitaciones
 
-- El periodo mínimo lo fija el driver. En el equipo de prueba es de 10 ms, así que el objetivo de menos de 10 ms de extremo a extremo **no** es alcanzable con ese hardware en modo compartido; la estimación ronda los 22 ms.
+- **El retardo puede ser demasiado alto para hablar con cascos inalámbricos.** En el equipo de prueba (Logitech G733) se percibe claramente. Los ~29 ms que añaden driver y dispositivo en modo compartido no dependen de la app. Si tus cascos ofrecen *sidetone* por hardware (por ejemplo desde G HUB), úsalo: no pasa por el PC.
 - Con Bluetooth la latencia es mucho mayor y Sonaris no puede evitarlo.
 - Algunos cascos se anuncian como «Altavoces»: Sonaris pregunta una vez.
 - El modo RAW omite los efectos del fabricante (ecualizador o sonido envolvente virtual).

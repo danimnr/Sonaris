@@ -87,8 +87,11 @@ HRESULT Open(IMMDeviceEnumerator* enumerator, const std::wstring& id, bool isCap
             UINT32 def = 0, fundamental = 0, min = 0, max = 0;
             if (SUCCEEDED(client3->GetSharedModeEnginePeriod(format.get(), &def, &fundamental, &min, &max))) {
                 const UINT32 period = latency == Latency::Balanced ? def : min;
-                if (SUCCEEDED(client3->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period,
-                                                                   format.get(), nullptr))) {
+                // Its buffer is only about two periods, which drops samples on output. Worth it
+                // there only when it actually buys a shorter period.
+                const bool worthIt = isCapture || period < def;
+                if (worthIt && SUCCEEDED(client3->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period,
+                                                                              format.get(), nullptr))) {
                     s.period = period;
                     s.lowLatency = ready = true;
                 }
@@ -99,7 +102,8 @@ HRESULT Open(IMMDeviceEnumerator* enumerator, const std::wstring& id, bool isCap
         // Plain shared mode; a failed client cannot be initialised twice.
         hr = Activate(device.get(), raw, s);
         if (FAILED(hr)) return hr;
-        const REFERENCE_TIME duration = latency == Latency::Stable ? 1'000'000 : 0;  // 100 ms
+        // Capacity, not latency: the pacer decides how much is actually queued.
+        const REFERENCE_TIME duration = latency == Latency::Stable ? 1'000'000 : isCapture ? 0 : 400'000;
         hr = s.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, duration, 0,
                                   format.get(), nullptr);
         if (FAILED(hr)) return hr;
@@ -153,11 +157,25 @@ void Spread(const float* mono, const Stream& s, UINT32 frames, float from, float
     }
 }
 
+// Current time on the clock WASAPI stamps packets with, in 100 ns units.
+int64_t Now() {
+    static const int64_t frequency = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return c.QuadPart / frequency * 10'000'000 + c.QuadPart % frequency * 10'000'000 / frequency;
+}
+
 struct Output {
     Stream stream;
     dsp::Pacer pacer;
     std::vector<float> scratch;
     float gain = 0;  // starts silent and fades in
+    winrt::com_ptr<IAudioClock> clock;
+    UINT64 clockFrequency = 0, written = 0;
 
     HRESULT Write(const float* mono, size_t frames, float target, OutputStats& stats) {
         UINT32 queued = 0;
@@ -175,7 +193,17 @@ struct Output {
         Spread(scratch.data(), stream, static_cast<UINT32>(n), gain, next, data);
         gain = next;
         stats.frames += n;
-        return stream.render->ReleaseBuffer(static_cast<UINT32>(n), 0);
+        written += n;
+        hr = stream.render->ReleaseBuffer(static_cast<UINT32>(n), 0);
+        // How far behind our last sample the device really is, by its own clock.
+        UINT64 position = 0, at = 0;
+        if (clock && clockFrequency && SUCCEEDED(clock->GetPosition(&position, &at)) && position > 0) {
+            const double behind = static_cast<double>(written) / stream.rate -
+                                  static_cast<double>(position) / clockFrequency -
+                                  static_cast<double>(Now() - static_cast<int64_t>(at)) / 1e7;
+            stats.deviceDelayUs = static_cast<uint32_t>(std::max(0.0, behind) * 1e6);
+        }
+        return hr;
     }
 };
 
@@ -204,6 +232,8 @@ std::unique_ptr<Output> OpenOutput(IMMDeviceEnumerator* enumerator, const std::w
     stats.buffer = s.buffer;
     stats.queued = stats.underruns = stats.overruns = 0;
     stats.frames = 0;
+    s.client->GetService(__uuidof(IAudioClock), out->clock.put_void());
+    if (out->clock) out->clock->GetFrequency(&out->clockFrequency);
     return FAILED(s.client->Start()) ? nullptr : std::move(out);
 }
 
@@ -371,7 +401,9 @@ void Engine::Run() {
                 BYTE* data = nullptr;
                 UINT32 frames = 0;
                 DWORD flags = 0;
-                if (FAILED(hr = mic->capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+                UINT64 captureTime = 0;  // QPC time of the first frame, in 100 ns units
+                if (FAILED(hr = mic->capture->GetBuffer(&data, &frames, &flags, nullptr, &captureTime))) break;
+                stats_.captureDelayUs = static_cast<uint32_t>(std::max<int64_t>(0, Now() - static_cast<int64_t>(captureTime)) / 10);
                 const UINT32 n = std::min<UINT32>(frames, static_cast<UINT32>(dry.size()));
                 if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY && stats_.captured > 0) ++stats_.glitches;
                 if (flags & AUDCLNT_BUFFERFLAGS_SILENT) std::fill_n(dry.data(), n, 0.f);

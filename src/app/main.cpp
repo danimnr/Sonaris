@@ -338,6 +338,8 @@ int Diagnose(const std::wstring& path, int seconds, const std::wstring& mode, in
                      o == &s.monitor ? "monitor" : "cable", o->rate.load(), o->period.load(), o->buffer.load(),
                      o->queued.load(), o->underruns.load(), o->overruns.load(),
                      static_cast<unsigned long long>(o->frames.load()));
+    std::fprintf(file, "captureDelayMs=%.1f monitorDeviceDelayMs=%.1f\n", s.captureDelayUs / 1000.0,
+                 s.monitor.deviceDelayUs / 1000.0);
     std::fclose(file);
     engine.Stop();
     return 0;
