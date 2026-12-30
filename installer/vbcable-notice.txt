@@ -1,0 +1,17 @@
+VB-CABLE
+
+Sonaris usa VB-CABLE, un cable de audio virtual de VB-Audio Software, para entregar
+tu voz a Discord y otras aplicaciones. Este instalador lo instala solo si no lo tienes.
+
+VB-CABLE no forma parte de Sonaris ni está cubierto por su licencia MIT.
+
+  Origen: https://www.vb-cable.com
+  Licencia: https://vb-audio.com/Services/licensing.htm
+
+VB-CABLE es donationware: cualquier aportación es bienvenida. Si te resulta útil,
+dona en https://vb-cable.com. El uso profesional en empresas u organizaciones
+requiere comprar licencias.
+
+Al desinstalar Sonaris, VB-CABLE permanece (puede usarlo otra aplicación). Para
+quitarlo, ejecuta como administrador VBCABLE_Setup_x64.exe y pulsa "Remove Driver"
+antes de desinstalar Sonaris, o descarga de nuevo el paquete desde vb-cable.com.
