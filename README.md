@@ -24,6 +24,17 @@ C++20, WASAPI y `Windows.UI.Composition`. Sin Electron, .NET ni navegador embebi
 ## Compilar
 
 Necesitas Windows 11 x64, Visual Studio con «Desarrollo para escritorio con C++» y CMake.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+```
+
+El ejecutable queda en `build\Release\Sonaris.exe`. Para oír tu voz en Discord instala [VB-CABLE](https://vb-cable.com) y elige **CABLE Output** como micrófono. Si los efectos suenan mal, desactiva en Discord la supresión de ruido, la cancelación de eco y la ganancia automática.
+
+Con `-Installer` (requiere [Inno Setup 6](https://jrsoftware.org/isinfo.php)) descarga el paquete oficial de VB-CABLE, comprueba su SHA-256 y genera `dist\SonarisSetup.exe`, el único archivo que necesita el usuario.
+
+`Sonaris.exe --diagnose informe.txt 8` prueba el audio durante 8 segundos y guarda el resultado.
+
 ## Consumo medido
 
 En un solo equipo, con micrófono real y sin VB-CABLE instalado, promedios de 30 s:
@@ -35,17 +46,6 @@ En un solo equipo, con micrófono real y sin VB-CABLE instalado, promedios de 30
 
 La latencia de extremo a extremo aún no está medida.
 
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1
-```
-
-El ejecutable queda en `build\Release\Sonaris.exe`. Para oír tu voz en Discord instala [VB-CABLE](https://vb-cable.com) y elige **CABLE Output** como micrófono. Si los efectos suenan mal, desactiva en Discord la supresión de ruido, la cancelación de eco y la ganancia automática.
-
-`Sonaris.exe --diagnose informe.txt 8` prueba el audio durante 8 segundos y guarda el resultado.
-
-
-Con `-Installer` (requiere [Inno Setup 6](https://jrsoftware.org/isinfo.php)) descarga el paquete oficial de VB-CABLE, comprueba su SHA-256 y genera `dist\SonarisSetup.exe`, el único archivo que necesita el usuario.
 ## VB-CABLE
 
 VB-CABLE es un producto de [VB-Audio Software](https://vb-cable.com), no forma parte de Sonaris y **no** está cubierto por su licencia. Es donationware: si te resulta útil, [dona](https://vb-cable.com). El uso profesional en organizaciones requiere licencia ([condiciones](https://vb-audio.com/Services/licensing.htm)).
