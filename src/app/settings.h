@@ -37,7 +37,7 @@ struct Settings {
 
     void Load();
     void Save() const;
-    audio::Config AudioConfig() const { return {monitorOn, modulatorOn, micId, outputId, latency}; }
+    audio::Config AudioConfig() const { return {monitorOn, modulatorOn, false, micId, outputId, latency}; }
 };
 
 }  // namespace sonaris

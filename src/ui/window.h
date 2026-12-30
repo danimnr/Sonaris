@@ -22,8 +22,10 @@ struct Host {
     std::function<void()> minimized;   // send to the tray
     std::function<void()> confirmSpeakers;
     std::function<void()> installCable;
+    std::function<void()> volumeChanged;
     std::function<void(bool)> captureHotkey;  // suspends global hotkeys while one is being typed
     std::wstring hotkeyWarning;
+    bool hardwareSidetone = false;  // the headset itself is returning the voice
 };
 
 // The visible window. Destroyed when sent to the tray, which releases the compositor,

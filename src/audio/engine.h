@@ -18,6 +18,8 @@ enum class Latency : int { Auto, Minimum, Balanced, Stable };
 struct Config {
     bool monitor = false;    // hear yourself
     bool modulator = false;  // effects into VB-CABLE
+    // Capture without playing anything: headsets only return their sidetone while the mic is in use.
+    bool holdMic = false;
     std::wstring micId, outputId;  // empty: Windows default
     Latency latency = Latency::Auto;
 };

@@ -240,7 +240,7 @@ std::unique_ptr<Output> OpenOutput(IMMDeviceEnumerator* enumerator, const std::w
 }  // namespace
 
 void Engine::Apply(const Config& config, HWND window, UINT message) {
-    if (!config.monitor && !config.modulator) {
+    if (!config.monitor && !config.modulator && !config.holdMic) {
         Stop();
         return;
     }

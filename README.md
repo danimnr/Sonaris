@@ -59,7 +59,7 @@ Las cifras de CPU son tan bajas que la diferencia entre modos queda dentro del e
 
 ## Limitaciones
 
-- **El retardo puede ser demasiado alto para hablar con cascos inalámbricos.** En el equipo de prueba (Logitech G733) se percibe claramente. Los ~29 ms que añaden driver y dispositivo en modo compartido no dependen de la app. Si tus cascos ofrecen *sidetone* por hardware (por ejemplo desde G HUB), úsalo: no pasa por el PC.
+- **Con cascos inalámbricos, la monitorización por software tiene un retardo que se nota.** En el equipo de prueba (Logitech G733) los ~29 ms que añaden driver y dispositivo en modo compartido impiden hablar con comodidad. En los G633, G635, G733, G933 y G935 Sonaris usa en su lugar el sidetone del propio casco (orden USB documentada por [HeadsetControl](https://github.com/Sapd/HeadsetControl)): la voz no pasa por el PC. Mantiene el micrófono abierto, sin reproducir nada, para que funcione. Probado en la práctica solo el G733.
 - Con Bluetooth la latencia es mucho mayor y Sonaris no puede evitarlo.
 - Algunos cascos se anuncian como «Altavoces»: Sonaris pregunta una vez.
 - El modo RAW omite los efectos del fabricante (ecualizador o sonido envolvente virtual).

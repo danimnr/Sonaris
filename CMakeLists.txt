@@ -20,10 +20,11 @@ add_executable(Sonaris WIN32
     src/app/settings.cpp
     src/audio/devices.cpp
     src/audio/engine.cpp
+    src/audio/sidetone.cpp
     src/ui/gfx.cpp
     src/ui/window.cpp
     src/app/app.rc)
 target_link_libraries(Sonaris PRIVATE dsp
-    WindowsApp avrt dwmapi d3d11 d2d1 dwrite dxguid shell32 user32 gdi32 ole32 advapi32)
+    WindowsApp avrt dwmapi d3d11 d2d1 dwrite dxguid shell32 user32 gdi32 ole32 advapi32 setupapi hid)
 # The manifest comes from app.rc.
 target_link_options(Sonaris PRIVATE /MANIFEST:NO)

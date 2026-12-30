@@ -429,11 +429,17 @@ struct Window::Impl {
         DeviceRow(layer, 234, L"Auriculares", eRender, settings().outputId);
         SliderRow(layer, 276, 36, L"Volumen de tu voz", L"%", 0, 100, 5,
                   [this] { return std::round(settings().live.volume.load() * 100); },
-                  [this](float v) { settings().live.volume = v / 100; });
+                  [this](float v) {
+                      settings().live.volume = v / 100;
+                      host.volumeChanged();
+                  });
         if (settings().modulatorOn) {
             SelectorRow(layer, 318, L"Te escuchas con", {L"Voz original", L"Voz modificada"},
                         settings().live.monitorModified ? 1 : 0,
-                        [this](int i) { settings().live.monitorModified = i == 1; });
+                        [this](int i) {
+                            settings().live.monitorModified = i == 1;
+                            host.applyAudio();
+                        });
         } else {
             Add(layer.visual, Label({48, 318, 200, 36}, L"Te escuchas con", Font::Body, theme.text));
             Add(layer.visual, Label({300, 318, 372, 36}, L"Voz original (sin efectos)", Font::Body, theme.muted,
@@ -833,7 +839,12 @@ struct Window::Impl {
         const uint32_t rate = s.captureRate;
         wchar_t line[8][200] = {};
         if (!host.engine.running() || !rate) {
-            swprintf_s(line[0], L"Audio detenido: activa la monitorización o el modulador.");
+            if (host.hardwareSidetone) {
+                swprintf_s(line[0], L"Te oyes por el sidetone de tus cascos: el audio no pasa por el PC.");
+                swprintf_s(line[1], L"Abriendo el micrófono…");
+            } else {
+                swprintf_s(line[0], L"Audio detenido: activa la monitorización o el modulador.");
+            }
         } else {
             const auto ms = [](uint32_t frames, uint32_t hz) { return hz ? frames * 1000.0 / hz : 0.0; };
             swprintf_s(line[0], L"Micrófono: %u Hz, %u canales · periodo %.1f ms (%u muestras), búfer %u", rate,
@@ -855,6 +866,8 @@ struct Window::Impl {
             };
             output(line[2], line[3], L"Auriculares", host.engine.monitorState(), s.monitor);
             output(line[4], line[5], L"VB-CABLE", host.engine.cableState(), s.cable);
+            if (host.hardwareSidetone)
+                swprintf_s(line[2], L"Auriculares: sidetone de los cascos (la voz no pasa por el PC)");
             if (host.engine.monitorState() == audio::OutputState::Running)
                 swprintf_s(line[6], L"Latencia del monitor en Windows: al menos %.0f ms (captura %.0f + salida %.0f)",
                            (s.captureDelayUs + s.monitor.deviceDelayUs) / 1000.0, s.captureDelayUs / 1000.0,
@@ -930,7 +943,8 @@ struct Window::Impl {
         const auto monitorState = host.engine.monitorState();
         const auto cableState = host.engine.cableState();
         const int state = params().effect | s.monitorOn << 4 | s.modulatorOn << 5 | static_cast<int>(status) << 6 |
-                          static_cast<int>(monitorState) << 10 | static_cast<int>(cableState) << 13;
+                          static_cast<int>(monitorState) << 10 | static_cast<int>(cableState) << 13 |
+                          host.hardwareSidetone << 16;
         if (state == shownState) return;
         // The "what do you hear" row depends on the modulator.
         if (shownState >= 0 && s.modulatorOn != ((shownState >> 5 & 1) != 0) && page == Page::Home) {
@@ -952,6 +966,8 @@ struct Window::Impl {
             SetCaption(monitorText, L"Desactivada. Actívala para oírte en los auriculares.", theme.muted);
         else if (problem)
             SetCaption(monitorText, problem, theme.warning);
+        else if (host.hardwareSidetone)
+            SetCaption(monitorText, L"Activa: sidetone de tus cascos, sin retardo.", theme.text);
         else if (monitorState == audio::OutputState::Failed)
             SetCaption(monitorText, L"No se puede usar la salida elegida. Reintentando…", theme.warning);
         else if (monitorState == audio::OutputState::Running)

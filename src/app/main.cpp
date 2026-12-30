@@ -13,6 +13,7 @@
 
 #include "../audio/devices.h"
 #include "../audio/engine.h"
+#include "../audio/sidetone.h"
 #include "../ui/window.h"
 #include "resource.h"
 #include "settings.h"
@@ -44,6 +45,7 @@ public:
                   [this] { PostMessageW(hwnd, kMinimize, 0, 0); },
                   [this] { ConfirmSpeakers(); },
                   [this] { InstallCable(); },
+                  [this] { VolumeChanged(); },
                   [this](bool capturing) { capturing ? UnregisterHotkeys() : RegisterHotkeys(); },
                   {}};
     std::unique_ptr<ui::Window> window;
@@ -66,6 +68,7 @@ public:
         window.reset();
         watcher.Stop();
         engine.Stop();
+        if (host.hardwareSidetone) audio::Sidetone::Set(0);
         UnregisterHotkeys();
         settings.Save();
         NOTIFYICONDATAW icon{sizeof icon, hwnd, 1};
@@ -74,15 +77,41 @@ public:
 
     // ---- audio ------------------------------------------------------------
 
+    // Hearing yourself unprocessed on a supported headset is done by the headset itself:
+    // no added delay and no audio stream of ours.
+    bool UseHeadsetSidetone() const {
+        if (!settings.monitorOn || (settings.modulatorOn && settings.live.monitorModified)) return false;
+        const auto output = audio::ResolveDevice(eRender, settings.outputId);
+        const auto mic = audio::ResolveDevice(eCapture, settings.micId);
+        return audio::Sidetone::Supports(output.name, mic.name);
+    }
+
+    int SidetoneLevel() const { return static_cast<int>(settings.live.volume.load() * 100 + 0.5f); }
+
     void ApplyAudio() {
-        micInUse = settings.monitorOn || settings.modulatorOn ? audio::ResolveDevice(eCapture, settings.micId).id : L"";
+        const bool wasHardware = host.hardwareSidetone;
+        host.hardwareSidetone = UseHeadsetSidetone() && audio::Sidetone::Set(SidetoneLevel());
+        if (wasHardware && !host.hardwareSidetone) audio::Sidetone::Set(0);
+
+        auto config = settings.AudioConfig();
+        config.monitor = config.monitor && !host.hardwareSidetone;
+        config.holdMic = host.hardwareSidetone;
+        micInUse = config.monitor || config.modulator || config.holdMic
+                       ? audio::ResolveDevice(eCapture, settings.micId).id
+                       : L"";
         outputInUse = settings.monitorOn ? audio::ResolveDevice(eRender, settings.outputId).id : L"";
-        engine.Apply(settings.AudioConfig(), hwnd, kAudioStatus);
+        engine.Apply(config, hwnd, kAudioStatus);
+    }
+
+    void VolumeChanged() {
+        if (host.hardwareSidetone) audio::Sidetone::Set(SidetoneLevel());
     }
 
     bool SafeOutput() const {
         const auto output = audio::ResolveDevice(eRender, settings.outputId);
-        return output.headphones || output.id == settings.speakersAccepted;
+        if (output.headphones || output.id == settings.speakersAccepted) return true;
+        // Some headsets report themselves as speakers; a recognised one is safe.
+        return audio::Sidetone::Supports(output.name, output.name);
     }
 
     void SetMonitor(bool on) {
@@ -122,21 +151,21 @@ public:
 
     // Only restart audio when the devices it uses actually changed.
     void DevicesChanged() {
-        if (engine.running()) {
+        const auto output = settings.monitorOn ? audio::ResolveDevice(eRender, settings.outputId).id : L"";
+        // Headphones unplugged: do not fall back to speakers on our own.
+        if (settings.monitorOn && output != outputInUse && !SafeOutput()) {
+            settings.monitorOn = false;
+            ApplyAudio();
+            settings.Save();
+        } else {
             const auto mic = audio::ResolveDevice(eCapture, settings.micId).id;
-            const auto output = settings.monitorOn ? audio::ResolveDevice(eRender, settings.outputId).id : L"";
-            // Headphones unplugged: do not fall back to speakers on our own.
-            if (settings.monitorOn && output != outputInUse && !SafeOutput()) {
-                settings.monitorOn = false;
-                ApplyAudio();
-                settings.Save();
-            } else if (mic != micInUse || output != outputInUse || engine.status() != audio::Status::Running ||
-                       engine.monitorState() == audio::OutputState::Failed ||
-                       (settings.modulatorOn && engine.cableState() != audio::OutputState::Running)) {
-                micInUse = mic;
-                outputInUse = output;
+            const bool moved = (engine.running() && mic != micInUse) || output != outputInUse;
+            // A headset forgets its sidetone level when power cycled, so always resend it.
+            ApplyAudio();
+            if (engine.running() && (moved || engine.status() != audio::Status::Running ||
+                                     engine.monitorState() == audio::OutputState::Failed ||
+                                     (settings.modulatorOn && engine.cableState() != audio::OutputState::Running)))
                 engine.Restart();
-            }
         }
         if (window) window->Refresh();
     }
@@ -356,6 +385,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (command == L"--diagnose" && argc > 2)
         return Diagnose(argv[2], argc > 3 ? _wtoi(argv[3]) : 8, argc > 4 ? argv[4] : L"monitor",
                         argc > 5 ? _wtoi(argv[5]) : 0);
+    // Diagnostic: report the headset's sidetone level and optionally change it.
+    if (command == L"--sidetone" && argc > 2) {
+        FILE* file = nullptr;
+        if (_wfopen_s(&file, argv[2], L"w") != 0 || !file) return 2;
+        std::fprintf(file, "before=%d\n", audio::Sidetone::Get());
+        if (argc > 3) std::fprintf(file, "accepted=%d\n", audio::Sidetone::Set(_wtoi(argv[3])) ? 1 : 0);
+        std::fprintf(file, "after=%d\n", audio::Sidetone::Get());
+        std::fclose(file);
+        return 0;
+    }
     if (command == L"--quit") {
         if (const HWND running = FindWindowW(kControllerClass, nullptr)) PostMessageW(running, WM_CLOSE, 0, 0);
         return 0;
