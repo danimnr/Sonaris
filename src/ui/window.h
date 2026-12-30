@@ -4,7 +4,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "../app/settings.h"
 #include "../audio/devices.h"
@@ -16,22 +15,28 @@ namespace sonaris::ui {
 struct Host {
     Settings& settings;
     audio::Engine& engine;
-    bool& listen;
-    std::function<void()> restartAudio;
-    std::function<void()> changed;  // settings modified: persist and refresh the tray
-    std::function<void()> closed;   // user closed the window
+    std::function<void(bool)> setMonitor, setModulator;
+    std::function<void()> applyAudio;  // devices or latency changed
+    std::function<void()> changed;     // persist and refresh
+    std::function<void()> exit;        // close completely
+    std::function<void()> minimized;   // send to the tray
+    std::function<void()> confirmSpeakers;
+    std::function<void()> installCable;
+    std::function<void(bool)> captureHotkey;  // suspends global hotkeys while one is being typed
     std::wstring hotkeyWarning;
 };
 
-// The visible window. Created on demand and destroyed when sent to the tray,
-// which releases the compositor and every GPU surface.
+// The visible window. Destroyed when sent to the tray, which releases the compositor,
+// every GPU surface and all visual timers.
 class Window {
 public:
     explicit Window(Host& host);
     ~Window();
     void Show();
-    // Re-reads application state (audio status, effect, enabled) into the visuals.
+    // Re-reads application state into the visuals.
     void Refresh();
+    // Asks before monitoring into something that is not headphones.
+    void AskSpeakers(std::wstring const& device);
 
 private:
     struct Impl;

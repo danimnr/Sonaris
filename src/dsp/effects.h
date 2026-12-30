@@ -28,8 +28,7 @@ const EffectSpec& Spec(int effect);
 // Written by the UI thread, read by the audio thread.
 struct Params {
     std::atomic<int> effect{0};
-    std::atomic<bool> enabled{true};
-    std::atomic<bool> gate{true};
+    std::atomic<bool> gate{false};
     std::atomic<float> gateDb{-45.f};
     std::array<std::array<std::atomic<float>, kMaxParams>, kEffectCount> value{};
 

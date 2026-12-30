@@ -1,10 +1,11 @@
 // Behaviour checks for the DSP layer. Exit code = number of failures.
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <vector>
 
 #include "../src/dsp/effects.h"
-#include "../src/dsp/fifo.h"
+#include "../src/dsp/pacer.h"
 
 using namespace sonaris::dsp;
 
@@ -76,6 +77,7 @@ int main() {
     }
     {
         Params p;
+        p.gate = true;
         p.gateDb = -30;
         auto quiet = Sine(300, 0.005f, 48000);
         Process(quiet, p);
@@ -106,34 +108,62 @@ int main() {
         const size_t at = 2000 + static_cast<size_t>(0.22f * kRate);
         Check(std::fabs(v[at]) > 0.3f || std::fabs(v[at + 1]) > 0.3f, "Eco repeats after the configured delay");
     }
-    // Two clocks 0.1 % apart for two minutes: no underruns, bounded latency.
-    for (const double drift : {1.001, 0.999}) {
-        DriftFifo fifo;
-        fifo.Prepare(48000, 48000, 1200);  // one capture period plus 1.5 render periods
-        std::vector<float> in(480, 0.1f), out(480);
-        double produced = 0;
-        double worst = 0;
-        for (int block = 0; block < 12000; ++block) {
-            produced += 480 * drift;
-            while (produced >= 480) fifo.Push(in.data(), 480), produced -= 480;
-            fifo.Pull(out.data(), 480);
-            if (block > 100) worst = std::max(worst, fifo.Fill());
+    // Capture and render clocks 300 ppm apart (real devices stay below that) for five minutes,
+    // at several phases. A glitch is the render engine finding less than a period queued.
+    for (const double drift : {1.0003, 0.9997}) {
+        int lateGlitches = 0;
+        double worstQueue = 0;
+        for (const double phase : {0.0, 0.0025, 0.005, 0.0099}) {
+            Pacer pacer;
+            pacer.Prepare({48000, 48000, 480, 480, 144, 960, true}, 480);
+            std::vector<float> in(480, 0.1f), out(2112);
+            const double capturePeriod = 0.01 / drift;
+            double nextCapture = capturePeriod, nextRender = 0.01 + phase;
+            uint32_t queued = 0;
+            while (nextCapture < 300) {
+                if (nextCapture <= nextRender) {
+                    queued += static_cast<uint32_t>(
+                        pacer.Process(in.data(), 480, queued, out.data(), out.size() - queued));
+                    if (nextCapture > 150) worstQueue = std::max<double>(worstQueue, queued);
+                    nextCapture += capturePeriod;
+                } else {
+                    if (queued < 480 && nextRender > 150) ++lateGlitches;  // after it has adapted
+                    queued -= std::min<uint32_t>(queued, 480);
+                    nextRender += 0.01;
+                }
+            }
         }
-        Check(fifo.Underruns() == 0 && worst < 2400, drift > 1 ? "Fifo absorbs a fast microphone" : "Fifo absorbs a slow microphone");
+        std::printf("     late glitches %d, worst queue %.0f frames\n", lateGlitches, worstQueue);
+        Check(lateGlitches == 0 && worstQueue <= 1600,
+              drift > 1 ? "Pacer absorbs a fast microphone" : "Pacer absorbs a slow microphone");
     }
     {
-        DriftFifo fifo;
-        fifo.Prepare(44100, 48000, 900);
-        auto in = Sine(440, 0.5f, 441);
-        std::vector<float> out(480), all;
-        double phase = 0;
+        Pacer pacer;
+        pacer.Prepare({44100, 48000, 441, 480, 144, 960, true}, 441);
+        std::vector<float> in(441), out(2112), all;
+        double angle = 0;
+        uint32_t queued = 0;
         for (int block = 0; block < 300; ++block) {
-            for (float& s : in) s = 0.5f * static_cast<float>(std::sin(phase)), phase += 6.283185307179586 * 440 / 44100;
-            fifo.Push(in.data(), in.size());
-            fifo.Pull(out.data(), out.size());
-            all.insert(all.end(), out.begin(), out.end());
+            for (float& s : in) s = 0.5f * static_cast<float>(std::sin(angle)), angle += 6.283185307179586 * 440 / 44100;
+            const size_t n = pacer.Process(in.data(), in.size(), queued, out.data(), out.size() - queued);
+            all.insert(all.end(), out.begin(), out.begin() + n);
+            queued = static_cast<uint32_t>(queued + n);
+            queued -= std::min<uint32_t>(queued, 480);
         }
-        Check(std::abs(Dominant(all) - 440) <= 3, "Fifo keeps the pitch when resampling 44.1 to 48 kHz");
+        Check(std::abs(Dominant(all) - 440) <= 3, "Pacer keeps the pitch when resampling 44.1 to 48 kHz");
+    }
+    // Cost of each effect per 10 ms packet, for the record.
+    for (int e = 0; e < kEffectCount; ++e) {
+        Params p;
+        p.effect = e;
+        p.gate = true;
+        Chain chain;
+        chain.Prepare(kRate);
+        auto block = Sine(220, 0.4f, 480);
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 2000; ++i) chain.Process(block.data(), block.size(), p);
+        const std::chrono::duration<double, std::micro> spent = std::chrono::steady_clock::now() - start;
+        std::printf("     %ls: %.1f us per 10 ms packet\n", Spec(e).name, spent.count() / 2000);
     }
     return failures;
 }

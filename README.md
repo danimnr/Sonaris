@@ -3,23 +3,24 @@
 </p>
 
 <h1 align="center">Sonaris</h1>
-<p align="center">Modulador de voz en tiempo real para Windows 11, ligero y nativo.</p>
+<p align="center">Escúchate en tus auriculares en tiempo real. Ligero y nativo para Windows 11.</p>
 
-> **En desarrollo.** La app y el instalador único compilan. Falta probar el instalador en un equipo limpio y la llamada real en Discord.
+> **En desarrollo.** Falta probar el instalador en un equipo limpio, la llamada real en Discord y medir la latencia con hardware.
 
-<p align="center"><img src="assets/captura.png" alt="Pantalla principal de Sonaris" width="720"></p>
+<p align="center"><img src="assets/captura.png" alt="Pantalla de monitorización de Sonaris" width="720"></p>
 
 ## Qué hace
 
-Captura tu micrófono, le aplica un efecto y lo entrega a [VB-CABLE](https://vb-cable.com), que Discord u otra app usa como micrófono.
+**Monitorización de voz (principal).** Devuelve tu micrófono a tus auriculares, sin mesa de sonido y sin instalar ningún driver.
 
-- Voces: original, grave, agudo, robot, radio y eco, con parámetros ajustables.
-- Puerta de ruido y escucha de prueba.
-- Atajos globales: `Ctrl+Alt+F1`…`F6` cambian de voz, `Ctrl+Alt+F9` activa o desactiva.
-- Interfaz con transiciones de elemento compartido, magnification, crossfade y desenfoque ajustable.
-- Se queda en la bandeja al cerrar la ventana.
+- Selección de micrófono y auriculares, volumen propio y medidor de nivel.
+- Avisa antes de usar una salida que no se identifica como auriculares, para evitar acoples.
+- Modos de latencia: automática, mínima, equilibrada y máxima estabilidad.
+- Atajo global configurable (`Ctrl+Alt+F8`).
 
-C++20, WASAPI y `Windows.UI.Composition`. Sin Electron, .NET ni navegador embebido.
+**Modulador de voz (opcional).** Voces grave, aguda, robot, radio y eco hacia [VB-CABLE](https://vb-cable.com), que Discord usa como micrófono. Puedes oírte con la voz original o la modificada.
+
+**Ciclo de vida.** No se inicia con Windows ni instala servicios. Cerrar la ventana sale del todo; minimizar lo deja en la bandeja. Con ambas funciones apagadas no abre ningún dispositivo de audio.
 
 ## Compilar
 
@@ -29,22 +30,42 @@ Necesitas Windows 11 x64, Visual Studio con «Desarrollo para escritorio con C++
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
 
-El ejecutable queda en `build\Release\Sonaris.exe`. Para oír tu voz en Discord instala [VB-CABLE](https://vb-cable.com) y elige **CABLE Output** como micrófono. Si los efectos suenan mal, desactiva en Discord la supresión de ruido, la cancelación de eco y la ganancia automática.
+El ejecutable queda en `build\Release\Sonaris.exe`. Con `-Installer` (requiere [Inno Setup 6](https://jrsoftware.org/isinfo.php)) descarga el paquete oficial de VB-CABLE, comprueba su SHA-256 y genera `dist\SonarisSetup.exe`. VB-CABLE es una casilla opcional del instalador.
 
-Con `-Installer` (requiere [Inno Setup 6](https://jrsoftware.org/isinfo.php)) descarga el paquete oficial de VB-CABLE, comprueba su SHA-256 y genera `dist\SonarisSetup.exe`, el único archivo que necesita el usuario.
+## Arquitectura
 
-`Sonaris.exe --diagnose informe.txt 8` prueba el audio durante 8 segundos y guarda el resultado.
+- C++20, WASAPI y `Windows.UI.Composition`. Sin Electron, .NET ni procesos auxiliares.
+- **Un hilo de audio** (MMCSS «Pro Audio»), despertado solo por el evento de captura. Una captura, hasta dos salidas independientes: si una falla, la otra sigue.
+- La voz original se escribe **antes** de ejecutar los efectos; el DSP solo existe con el modulador activo.
+- **Una sola cola por salida**: el propio búfer del dispositivo. No hay FIFO intermedio que añada retardo, ni hace falta un anillo entre hilos.
+- La deriva entre relojes se corrige remuestreando un máximo de ±0,5 %. En modo automático el margen crece si detecta vaciados.
+- `IAudioClient3` con el periodo mínimo del dispositivo y modo sin procesado (RAW) cuando el driver lo admite. Nunca modo exclusivo.
+- Sin SIMD manual: el efecto más caro tarda 29 µs por paquete de 10 ms.
 
-## Consumo medido
+## Mediciones
 
-En un solo equipo, con micrófono real y sin VB-CABLE instalado, promedios de 30 s:
+Compilación Release, un solo equipo (micrófono y cascos USB Logitech G733, sin VB-CABLE), 30 s por modo, motor sin interfaz:
 
-| Estado | CPU (de un núcleo) | RAM privada |
-|---|---|---|
-| Ventana abierta | 0,05 % | 19 MB |
-| En la bandeja | 0,1 % o menos | 6,5 MB |
+| Modo | CPU (de un núcleo) | Memoria privada | Hilos | Vaciados / descartes |
+|---|---|---|---|---|
+| Todo apagado | 0,00 % | 1,6 MB | 1 | — |
+| Solo monitorización | 0,26 % | 2,0 MB | 4 | 0 / 0 |
+| Solo modulador | 0,16 % | 2,1 MB | 4 | — |
+| Ambos | 0,05 % | 2,1 MB | 4 | 0 / 0 |
 
-La latencia de extremo a extremo aún no está medida.
+Las cifras de CPU son tan bajas que la diferencia entre modos queda dentro del error de medida. Sin VB-CABLE, los modos con modulador no incluyen la salida al cable. La interfaz abierta suma memoria.
+
+**La latencia real no está medida** (requiere un cable de bucle). La pantalla «Información de audio» muestra una estimación de los búferes de software.
+
+## Limitaciones
+
+- El periodo mínimo lo fija el driver. En el equipo de prueba es de 10 ms, así que el objetivo de menos de 10 ms de extremo a extremo **no** es alcanzable con ese hardware en modo compartido; la estimación ronda los 22 ms.
+- Con Bluetooth la latencia es mucho mayor y Sonaris no puede evitarlo.
+- Algunos cascos se anuncian como «Altavoces»: Sonaris pregunta una vez.
+- El modo RAW omite los efectos del fabricante (ecualizador o sonido envolvente virtual).
+- Sin soporte para lectores de pantalla; sí navegación por teclado.
+
+`Sonaris.exe --diagnose informe.txt 30 both` genera las mediciones (`off`, `monitor`, `modulator`, `both`) con el monitor silenciado.
 
 ## VB-CABLE
 

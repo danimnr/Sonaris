@@ -10,7 +10,7 @@
 #include <memory>
 #include <vector>
 
-#include "../dsp/fifo.h"
+#include "../dsp/pacer.h"
 #include "devices.h"
 
 namespace sonaris::audio {
@@ -29,6 +29,7 @@ struct Stream {
     HANDLE event = nullptr;
     Sample sample = Sample::Float32;
     UINT32 rate = 0, channels = 0, period = 0, buffer = 0;
+    bool lowLatency = false, raw = false;
 
     Stream() = default;
     Stream(const Stream&) = delete;
@@ -50,39 +51,57 @@ bool SampleFormat(const WAVEFORMATEX& f, Sample& out) {
     return false;
 }
 
-HRESULT Open(IMMDeviceEnumerator* enumerator, const std::wstring& id, bool isCapture, Stream& s) {
+HRESULT Activate(IMMDevice* device, bool raw, Stream& s) {
+    s.client = nullptr;
+    s.raw = false;
+    const HRESULT hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, s.client.put_void());
+    if (FAILED(hr) || !raw) return hr;
+    // Raw mode skips the driver's processing objects and the delay they add; not all offer it.
+    if (const auto client2 = s.client.try_as<IAudioClient2>()) {
+        AudioClientProperties properties{sizeof properties, FALSE, AudioCategory_Other, AUDCLNT_STREAMOPTIONS_RAW};
+        s.raw = SUCCEEDED(client2->SetClientProperties(&properties));
+    }
+    return hr;
+}
+
+HRESULT Open(IMMDeviceEnumerator* enumerator, const std::wstring& id, bool isCapture, Latency latency, Stream& s) {
     winrt::com_ptr<IMMDevice> device;
     HRESULT hr = enumerator->GetDevice(id.c_str(), device.put());
     if (FAILED(hr)) return hr;
 
-    hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, s.client.put_void());
+    const bool raw = latency == Latency::Auto || latency == Latency::Minimum;
+    hr = Activate(device.get(), raw, s);
     if (FAILED(hr)) return hr;
 
-    WAVEFORMATEX* raw = nullptr;
-    hr = s.client->GetMixFormat(&raw);
+    WAVEFORMATEX* mix = nullptr;
+    hr = s.client->GetMixFormat(&mix);
     if (FAILED(hr)) return hr;
-    const std::unique_ptr<WAVEFORMATEX, CoTaskFree> format(raw);
+    const std::unique_ptr<WAVEFORMATEX, CoTaskFree> format(mix);
     if (!SampleFormat(*format, s.sample)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
     s.rate = format->nSamplesPerSec;
     s.channels = format->nChannels;
 
-    // Smallest engine period the driver offers; plain shared mode otherwise.
     bool ready = false;
-    if (const auto client3 = s.client.try_as<IAudioClient3>()) {
-        UINT32 def = 0, fundamental = 0, min = 0, max = 0;
-        if (SUCCEEDED(client3->GetSharedModeEnginePeriod(format.get(), &def, &fundamental, &min, &max)) &&
-            SUCCEEDED(client3->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, min, format.get(),
-                                                           nullptr))) {
-            s.period = min;
-            ready = true;
+    if (latency != Latency::Stable) {
+        if (const auto client3 = s.client.try_as<IAudioClient3>()) {
+            UINT32 def = 0, fundamental = 0, min = 0, max = 0;
+            if (SUCCEEDED(client3->GetSharedModeEnginePeriod(format.get(), &def, &fundamental, &min, &max))) {
+                const UINT32 period = latency == Latency::Balanced ? def : min;
+                if (SUCCEEDED(client3->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period,
+                                                                   format.get(), nullptr))) {
+                    s.period = period;
+                    s.lowLatency = ready = true;
+                }
+            }
         }
     }
     if (!ready) {
-        s.client = nullptr;
-        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, s.client.put_void());
+        // Plain shared mode; a failed client cannot be initialised twice.
+        hr = Activate(device.get(), raw, s);
         if (FAILED(hr)) return hr;
-        hr = s.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, format.get(),
-                                  nullptr);
+        const REFERENCE_TIME duration = latency == Latency::Stable ? 1'000'000 : 0;  // 100 ms
+        hr = s.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, duration, 0,
+                                  format.get(), nullptr);
         if (FAILED(hr)) return hr;
         REFERENCE_TIME period = 0;
         s.client->GetDevicePeriod(&period, nullptr);
@@ -91,6 +110,7 @@ HRESULT Open(IMMDeviceEnumerator* enumerator, const std::wstring& id, bool isCap
 
     hr = s.client->GetBufferSize(&s.buffer);
     if (FAILED(hr)) return hr;
+    // Event mode requires a handle on render streams too, even though only capture is waited on.
     s.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     hr = s.client->SetEventHandle(s.event);
     if (FAILED(hr)) return hr;
@@ -114,12 +134,16 @@ void Downmix(const BYTE* data, const Stream& s, UINT32 frames, float* out) {
     }
 }
 
-void Spread(const float* mono, const Stream& s, UINT32 frames, float gain, BYTE* data) {
+// Writes mono to the front pair, ramping the gain across the block to avoid clicks.
+void Spread(const float* mono, const Stream& s, UINT32 frames, float from, float to, BYTE* data) {
+    const float step = (to - from) / static_cast<float>(frames);
+    float gain = from;
     for (UINT32 n = 0; n < frames; ++n) {
+        gain += step;
         const float v = std::clamp(mono[n] * gain, -1.f, 1.f);
         for (UINT32 c = 0; c < s.channels; ++c) {
             const size_t i = static_cast<size_t>(n) * s.channels + c;
-            const float x = c < 2 ? v : 0.f;  // front pair only on surround devices
+            const float x = c < 2 ? v : 0.f;
             switch (s.sample) {
                 case Sample::Float32: reinterpret_cast<float*>(data)[i] = x; break;
                 case Sample::Int16: reinterpret_cast<int16_t*>(data)[i] = static_cast<int16_t>(x * 32767.f); break;
@@ -131,37 +155,88 @@ void Spread(const float* mono, const Stream& s, UINT32 frames, float gain, BYTE*
 
 struct Output {
     Stream stream;
-    dsp::DriftFifo fifo;
+    dsp::Pacer pacer;
+    std::vector<float> scratch;
+    float gain = 0;  // starts silent and fades in
 
-    // Keep about two periods queued in the device: more would only add latency.
-    HRESULT Feed(std::vector<float>& scratch, float gain, std::atomic<uint64_t>& counter) {
-        UINT32 padding = 0;
-        HRESULT hr = stream.client->GetCurrentPadding(&padding);
+    HRESULT Write(const float* mono, size_t frames, float target, OutputStats& stats) {
+        UINT32 queued = 0;
+        HRESULT hr = stream.client->GetCurrentPadding(&queued);
         if (FAILED(hr)) return hr;
-        const UINT32 goal = std::min(stream.buffer, stream.period * 2);
-        if (padding >= goal) return S_OK;
-        const UINT32 frames = std::min<UINT32>(goal - padding, static_cast<UINT32>(scratch.size()));
+        const size_t n = pacer.Process(mono, frames, queued, scratch.data(), stream.buffer - queued);
+        stats.queued = queued;
+        stats.underruns = pacer.underruns();
+        stats.overruns = pacer.overruns();
+        if (n == 0) return S_OK;
         BYTE* data = nullptr;
-        hr = stream.render->GetBuffer(frames, &data);
+        hr = stream.render->GetBuffer(static_cast<UINT32>(n), &data);
         if (FAILED(hr)) return hr;
-        fifo.Pull(scratch.data(), frames);
-        Spread(scratch.data(), stream, frames, gain, data);
-        counter += frames;
-        return stream.render->ReleaseBuffer(frames, 0);
+        const float next = gain + std::clamp(target - gain, -0.34f, 0.34f);  // full swing in 3 packets
+        Spread(scratch.data(), stream, static_cast<UINT32>(n), gain, next, data);
+        gain = next;
+        stats.frames += n;
+        return stream.render->ReleaseBuffer(static_cast<UINT32>(n), 0);
     }
 };
 
+std::unique_ptr<Output> OpenOutput(IMMDeviceEnumerator* enumerator, const std::wstring& id, const Stream& mic,
+                                   Latency latency, OutputStats& stats) {
+    auto out = std::make_unique<Output>();
+    if (id.empty() || FAILED(Open(enumerator, id, false, latency, out->stream))) return nullptr;
+    Stream& s = out->stream;
+
+    const auto ms = [&](double value) { return static_cast<uint32_t>(value * s.rate / 1000); };
+    dsp::Pacer::Setup setup;
+    setup.inRate = mic.rate;
+    setup.outRate = s.rate;
+    setup.capturePeriod = mic.period;
+    setup.renderPeriod = s.period;
+    setup.margin = ms(latency == Latency::Auto ? 3 : latency == Latency::Minimum ? 1.5
+                      : latency == Latency::Balanced ? 8 : 25);
+    setup.maxMargin = std::max(setup.margin, ms(latency == Latency::Stable ? 40 : 20));
+    setup.adaptive = latency != Latency::Minimum;
+    out->pacer.Prepare(setup, mic.buffer);
+    out->scratch.resize(s.buffer);
+
+    stats.rate = s.rate;
+    stats.channels = s.channels;
+    stats.period = s.period;
+    stats.buffer = s.buffer;
+    stats.queued = stats.underruns = stats.overruns = 0;
+    stats.frames = 0;
+    return FAILED(s.client->Start()) ? nullptr : std::move(out);
+}
+
 }  // namespace
 
-void Engine::Start(const Config& config, HWND window, UINT message) {
-    Stop();
+void Engine::Apply(const Config& config, HWND window, UINT message) {
+    if (!config.monitor && !config.modulator) {
+        Stop();
+        return;
+    }
+    {
+        const std::lock_guard lock(mutex_);
+        config_ = config;
+    }
     window_ = window;
     message_ = message;
-    stats_.captured = stats_.renderedCable = stats_.renderedMonitor = 0;
-    stats_.underruns = 0;
+    if (thread_.joinable()) {
+        SetEvent(changed_);
+        return;
+    }
     stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    changed_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     Report(Status::Starting);
-    thread_ = std::thread(&Engine::Run, this, config);
+    thread_ = std::thread(&Engine::Run, this);
+}
+
+void Engine::Restart() {
+    if (!thread_.joinable()) return;
+    {
+        const std::lock_guard lock(mutex_);
+        reopen_ = true;
+    }
+    SetEvent(changed_);
 }
 
 void Engine::Stop() {
@@ -170,8 +245,11 @@ void Engine::Stop() {
         thread_.join();
     }
     if (stop_) CloseHandle(stop_);
-    stop_ = nullptr;
+    if (changed_) CloseHandle(changed_);
+    stop_ = changed_ = nullptr;
     status_ = Status::Stopped;
+    monitorState_ = cableState_ = OutputState::Off;
+    level_ = 0;
 }
 
 void Engine::Report(Status status) {
@@ -179,113 +257,161 @@ void Engine::Report(Status status) {
     if (window_) PostMessageW(window_, message_, 0, 0);
 }
 
-void Engine::Run(Config config) {
+void Engine::Run() {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     DWORD task = 0;
     const HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
+    if (mmcss) AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_CRITICAL);
     {
         const auto enumerator =
             winrt::try_create_instance<IMMDeviceEnumerator>(__uuidof(MMDeviceEnumerator), CLSCTX_ALL);
 
-        // Never capture from the cable itself and never monitor into it: both would loop.
-        const auto pick = [](EDataFlow flow, const std::wstring& wanted) -> std::wstring {
-            const auto devices = ListDevices(flow);
-            const auto usable = [&](const std::wstring& id) {
-                return std::any_of(devices.begin(), devices.end(),
-                                   [&](const Device& d) { return d.id == id && !IsCableName(d.name); });
-            };
-            if (usable(wanted)) return wanted;
-            if (const auto def = DefaultDeviceId(flow); usable(def)) return def;
-            for (const auto& d : devices)
-                if (!IsCableName(d.name)) return d.id;
-            return {};
+        Config active;
+        std::unique_ptr<Stream> mic;
+        std::unique_ptr<Output> monitor, cable;
+        std::unique_ptr<dsp::Chain> chain;  // only exists while the modulator is on
+        std::vector<float> dry, wet;
+        bool dirty = true, reopen = true;
+
+        // Device work happens here, between packets, and only when asked for.
+        const auto reconfigure = [&] {
+            Config next;
+            {
+                const std::lock_guard lock(mutex_);
+                next = config_;
+                reopen |= reopen_;
+                reopen_ = false;
+            }
+            if (next.micId != active.micId || next.latency != active.latency) reopen = true;
+            if (reopen) {
+                monitor.reset();
+                cable.reset();
+                mic.reset();
+                stats_.captured = 0;
+                stats_.glitches = 0;
+            }
+            if (next.outputId != active.outputId) monitor.reset();
+            active = next;
+            reopen = false;
+            if (!enumerator) return Report(Status::Failed);
+
+            if (!mic) {
+                const auto device = ResolveDevice(eCapture, active.micId);
+                auto stream = std::make_unique<Stream>();
+                const HRESULT hr = device.id.empty()
+                                       ? HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+                                       : Open(enumerator.get(), device.id, true, active.latency, *stream);
+                const HRESULT started = SUCCEEDED(hr) ? stream->client->Start() : hr;
+                if (FAILED(started)) {
+                    monitorState_ = cableState_ = OutputState::Off;
+                    return Report(started == E_ACCESSDENIED                            ? Status::MicDenied
+                                  : started == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ? Status::NoMic
+                                                                                    : Status::Failed);
+                }
+                mic = std::move(stream);
+                stats_.captureRate = mic->rate;
+                stats_.captureChannels = mic->channels;
+                stats_.capturePeriod = mic->period;
+                stats_.captureBuffer = mic->buffer;
+                stats_.lowLatency = mic->lowLatency;
+                stats_.raw = mic->raw;
+                dry.assign(mic->buffer, 0.f);
+                wet.assign(mic->buffer, 0.f);
+                chain.reset();
+            }
+
+            if (!active.monitor) monitor.reset();
+            if (active.monitor && !monitor) {
+                monitor = OpenOutput(enumerator.get(), ResolveDevice(eRender, active.outputId).id, *mic,
+                                     active.latency, stats_.monitor);
+            }
+            monitorState_ = !active.monitor ? OutputState::Off : monitor ? OutputState::Running : OutputState::Failed;
+
+            if (!active.modulator) {
+                cable.reset();
+                chain.reset();
+                cableState_ = OutputState::Off;
+            } else {
+                if (!chain) {
+                    chain = std::make_unique<dsp::Chain>();
+                    chain->Prepare(static_cast<float>(mic->rate));
+                }
+                bool missing = false;
+                if (!cable) {
+                    const auto device = FindCableInput();
+                    missing = device.id.empty();
+                    cable = OpenOutput(enumerator.get(), device.id, *mic, active.latency, stats_.cable);
+                }
+                cableState_ = cable     ? OutputState::Running
+                              : missing ? OutputState::Missing
+                                        : OutputState::Failed;
+            }
+            Report(Status::Running);
         };
 
-        Stream mic;
-        std::unique_ptr<Output> cable, monitor;
-
-        const HRESULT micResult = [&] {
-            const auto id = pick(eCapture, config.micId);
-            return !enumerator || id.empty() ? HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
-                                             : Open(enumerator.get(), id, true, mic);
-        }();
-
-        if (FAILED(micResult)) {
-            Report(micResult == E_ACCESSDENIED                            ? Status::MicDenied
-                   : micResult == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ? Status::NoMic
-                                                                      : Status::Failed);
-        } else {
-            stats_.captureRate = mic.rate;
-            stats_.capturePeriod = mic.period;
-
-            const auto openOutput = [&](const std::wstring& id) {
-                auto out = std::make_unique<Output>();
-                if (id.empty() || FAILED(Open(enumerator.get(), id, false, out->stream))) return std::unique_ptr<Output>();
-                const double renderPeriod = static_cast<double>(out->stream.period) * mic.rate / out->stream.rate;
-                out->fifo.Prepare(mic.rate, out->stream.rate,
-                                  static_cast<size_t>(mic.period + renderPeriod * 1.5));
-                return out;
-            };
-            cable = openOutput(FindCableInput().id);
-            if (config.monitor) monitor = openOutput(pick(eRender, config.monitorId));
-            if (cable) stats_.renderPeriod = cable->stream.period;
-            else if (monitor) stats_.renderPeriod = monitor->stream.period;
-
-            auto chain = std::make_unique<dsp::Chain>();
-            chain->Prepare(static_cast<float>(mic.rate));
-            std::vector<float> in(mic.buffer);
-            UINT32 largest = 0;
-            if (cable) largest = cable->stream.buffer;
-            if (monitor) largest = std::max(largest, monitor->stream.buffer);
-            std::vector<float> scratch(std::max<UINT32>(largest, 1));
-
-            HANDLE events[4] = {stop_, mic.event};
-            DWORD count = 2;
-            Output* outputs[2] = {cable.get(), monitor.get()};
-            HRESULT hr = S_OK;
-            for (Output* out : outputs) {
-                if (!out) continue;
-                events[count++] = out->stream.event;
-                if (SUCCEEDED(hr)) hr = out->stream.client->Start();
+        float peak = 0;
+        for (;;) {
+            if (dirty) {
+                reconfigure();
+                dirty = false;
             }
-            if (SUCCEEDED(hr)) hr = mic.client->Start();
-            if (SUCCEEDED(hr)) Report(cable ? Status::Running : Status::NoCable);
-
-            float peak = 0;
-            while (SUCCEEDED(hr)) {
-                const DWORD wait = WaitForMultipleObjects(count, events, FALSE, 2000);
-                if (wait == WAIT_OBJECT_0) break;
-                if (wait == WAIT_FAILED) {
-                    hr = E_FAIL;
-                    break;
-                }
-
-                // Hot path: no allocations, locks or I/O below.
-                UINT32 packet = 0;
-                while (SUCCEEDED(hr = mic.capture->GetNextPacketSize(&packet)) && packet > 0) {
-                    BYTE* data = nullptr;
-                    UINT32 frames = 0;
-                    DWORD flags = 0;
-                    if (FAILED(hr = mic.capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
-                    const UINT32 n = std::min<UINT32>(frames, static_cast<UINT32>(in.size()));
-                    if (flags & AUDCLNT_BUFFERFLAGS_SILENT) std::fill_n(in.data(), n, 0.f);
-                    else Downmix(data, mic, n, in.data());
-                    mic.capture->ReleaseBuffer(frames);
-
-                    chain->Process(in.data(), n, params_);
-                    for (UINT32 i = 0; i < n; ++i) peak = std::max(peak, std::fabs(in[i]));
-                    for (Output* out : outputs)
-                        if (out) out->fifo.Push(in.data(), n);
-                    stats_.captured += n;
-                }
-                if (peak > level_.load(std::memory_order_relaxed)) level_ = peak;
-                peak = 0;
-
-                if (SUCCEEDED(hr) && cable) hr = cable->Feed(scratch, 1.f, stats_.renderedCable);
-                if (SUCCEEDED(hr) && monitor) hr = monitor->Feed(scratch, monitorGain_, stats_.renderedMonitor);
-                stats_.underruns = (cable ? cable->fifo.Underruns() : 0) + (monitor ? monitor->fifo.Underruns() : 0);
+            HANDLE events[3] = {stop_, changed_, mic ? mic->event : nullptr};
+            const DWORD wait = WaitForMultipleObjects(mic ? 3 : 2, events, FALSE, mic ? 2000 : INFINITE);
+            if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
+            if (wait == WAIT_OBJECT_0 + 1) {
+                dirty = true;
+                continue;
             }
-            if (FAILED(hr)) Report(hr == E_ACCESSDENIED ? Status::MicDenied : Status::Failed);
+            if (!mic) continue;
+
+            // Hot path: no allocations, locks or I/O below.
+            HRESULT hr = wait == WAIT_TIMEOUT ? E_FAIL : S_OK;  // a silent capture stream is dead
+            UINT32 packet = 0;
+            while (SUCCEEDED(hr) && SUCCEEDED(hr = mic->capture->GetNextPacketSize(&packet)) && packet > 0) {
+                BYTE* data = nullptr;
+                UINT32 frames = 0;
+                DWORD flags = 0;
+                if (FAILED(hr = mic->capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+                const UINT32 n = std::min<UINT32>(frames, static_cast<UINT32>(dry.size()));
+                if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY && stats_.captured > 0) ++stats_.glitches;
+                if (flags & AUDCLNT_BUFFERFLAGS_SILENT) std::fill_n(dry.data(), n, 0.f);
+                else Downmix(data, *mic, n, dry.data());
+                mic->capture->ReleaseBuffer(frames);
+                for (UINT32 i = 0; i < n; ++i) peak = std::max(peak, std::fabs(dry[i]));
+                stats_.captured += n;
+
+                const float volume = live_.volume.load(std::memory_order_relaxed);
+                const bool modified = chain && live_.monitorModified.load(std::memory_order_relaxed);
+                // The untouched voice goes out first, so effects can never delay it.
+                if (monitor && !modified && FAILED(monitor->Write(dry.data(), n, volume, stats_.monitor))) {
+                    monitor.reset();
+                    monitorState_ = OutputState::Failed;
+                    Report(Status::Running);
+                }
+                if (chain) {
+                    std::copy_n(dry.data(), n, wet.data());
+                    chain->Process(wet.data(), n, params_);
+                    if (monitor && modified && FAILED(monitor->Write(wet.data(), n, volume, stats_.monitor))) {
+                        monitor.reset();
+                        monitorState_ = OutputState::Failed;
+                        Report(Status::Running);
+                    }
+                    if (cable && FAILED(cable->Write(wet.data(), n, 1.f, stats_.cable))) {
+                        cable.reset();
+                        cableState_ = OutputState::Failed;
+                        Report(Status::Running);
+                    }
+                }
+            }
+            if (peak > level_.load(std::memory_order_relaxed)) level_ = peak;
+            peak = 0;
+            if (FAILED(hr)) {
+                monitor.reset();
+                cable.reset();
+                mic.reset();
+                monitorState_ = cableState_ = OutputState::Off;
+                Report(hr == E_ACCESSDENIED ? Status::MicDenied : Status::Failed);
+            }
         }
     }
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);

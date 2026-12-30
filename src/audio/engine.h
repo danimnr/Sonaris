@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -10,45 +11,71 @@
 
 namespace sonaris::audio {
 
-enum class Status : int { Stopped, Starting, Running, NoCable, NoMic, MicDenied, Failed };
+enum class Status : int { Stopped, Starting, Running, NoMic, MicDenied, Failed };
+enum class OutputState : int { Off, Running, Missing, Failed };
+enum class Latency : int { Auto, Minimum, Balanced, Stable };
 
 struct Config {
-    std::wstring micId;      // empty: system default
-    std::wstring monitorId;  // empty: system default
-    bool monitor = false;
+    bool monitor = false;    // hear yourself
+    bool modulator = false;  // effects into VB-CABLE
+    std::wstring micId, outputId;  // empty: Windows default
+    Latency latency = Latency::Auto;
+};
+
+// Read by the audio thread on every packet.
+struct Live {
+    std::atomic<float> volume{0.5f};          // monitor gain, 0..1
+    std::atomic<bool> monitorModified{false};  // monitor the processed voice (needs the modulator)
+};
+
+struct OutputStats {
+    std::atomic<uint32_t> rate{0}, channels{0}, period{0}, buffer{0}, queued{0}, underruns{0}, overruns{0};
+    std::atomic<uint64_t> frames{0};
 };
 
 struct Stats {
-    std::atomic<uint64_t> captured{0}, renderedCable{0}, renderedMonitor{0};
-    std::atomic<uint32_t> underruns{0}, captureRate{0}, capturePeriod{0}, renderPeriod{0};
+    std::atomic<uint32_t> captureRate{0}, captureChannels{0}, capturePeriod{0}, captureBuffer{0}, glitches{0};
+    std::atomic<uint64_t> captured{0};
+    std::atomic<bool> lowLatency{false}, raw{false};
+    OutputStats monitor, cable;
 };
 
+// One thread, one microphone capture, up to two independent outputs. Nothing is opened
+// while both features are off.
 class Engine {
 public:
-    explicit Engine(const dsp::Params& params) : params_(params) {}
+    Engine(const dsp::Params& params, const Live& live) : params_(params), live_(live) {}
     ~Engine() { Stop(); }
 
-    // `message` is posted to `window` on every status change.
-    void Start(const Config& config, HWND window, UINT message);
+    // Starts, reconfigures or stops as needed. `message` is posted to `window` on status changes.
+    void Apply(const Config& config, HWND window, UINT message);
+    // Reopens every device, for hot-plug and resume.
+    void Restart();
     void Stop();
 
+    bool running() const { return thread_.joinable(); }
     Status status() const { return status_; }
+    OutputState monitorState() const { return monitorState_; }
+    OutputState cableState() const { return cableState_; }
     float TakeLevel() { return level_.exchange(0.f); }
     const Stats& stats() const { return stats_; }
-    void SetMonitorGain(float gain) { monitorGain_ = gain; }
 
 private:
-    void Run(Config config);
+    void Run();
     void Report(Status status);
 
     const dsp::Params& params_;
+    const Live& live_;
     std::thread thread_;
-    HANDLE stop_ = nullptr;
+    HANDLE stop_ = nullptr, changed_ = nullptr;
+    std::mutex mutex_;  // guards config_ and reopen_; never taken per packet
+    Config config_;
+    bool reopen_ = false;
     HWND window_ = nullptr;
     UINT message_ = 0;
     std::atomic<Status> status_{Status::Stopped};
+    std::atomic<OutputState> monitorState_{OutputState::Off}, cableState_{OutputState::Off};
     std::atomic<float> level_{0.f};
-    std::atomic<float> monitorGain_{1.f};
     Stats stats_;
 };
 

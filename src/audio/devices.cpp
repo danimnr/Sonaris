@@ -28,6 +28,20 @@ std::wstring NameOf(IMMDevice* device) {
     return name;
 }
 
+bool IsHeadphones(IMMDevice* device) {
+    winrt::com_ptr<IPropertyStore> store;
+    if (FAILED(device->OpenPropertyStore(STGM_READ, store.put()))) return false;
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    // PKEY_AudioEndpoint_FormFactor, spelled out because no import library defines it.
+    static constexpr PROPERTYKEY kFormFactor{
+        {0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}}, 0};
+    const bool result = SUCCEEDED(store->GetValue(kFormFactor, &value)) && value.vt == VT_UI4 &&
+                        (value.ulVal == Headphones || value.ulVal == Headset);
+    PropVariantClear(&value);
+    return result;
+}
+
 struct Notifications : winrt::implements<Notifications, IMMNotificationClient> {
     HWND window;
     UINT message;
@@ -58,7 +72,8 @@ std::vector<Device> ListDevices(EDataFlow flow) {
     collection->GetCount(&count);
     for (UINT i = 0; i < count; ++i) {
         winrt::com_ptr<IMMDevice> device;
-        if (SUCCEEDED(collection->Item(i, device.put()))) result.push_back({IdOf(device.get()), NameOf(device.get())});
+        if (SUCCEEDED(collection->Item(i, device.put())))
+            result.push_back({IdOf(device.get()), NameOf(device.get()), IsHeadphones(device.get())});
     }
     return result;
 }
@@ -75,6 +90,20 @@ bool IsCableName(const std::wstring& name) { return name.find(L"VB-Audio Virtual
 Device FindCableInput() {
     for (auto& device : ListDevices(eRender))
         if (IsCableName(device.name) && device.name.starts_with(L"CABLE Input")) return device;
+    return {};
+}
+
+Device ResolveDevice(EDataFlow flow, const std::wstring& wanted) {
+    const auto devices = ListDevices(flow);
+    const auto usable = [&](const std::wstring& id) -> const Device* {
+        for (const auto& d : devices)
+            if (d.id == id && !IsCableName(d.name)) return &d;
+        return nullptr;
+    };
+    if (const auto found = usable(wanted)) return *found;
+    if (const auto found = usable(DefaultDeviceId(flow))) return *found;
+    for (const auto& d : devices)
+        if (!IsCableName(d.name)) return d;
     return {};
 }
 

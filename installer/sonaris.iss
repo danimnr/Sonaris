@@ -1,4 +1,4 @@
-; Single download: installs Sonaris and, only if missing, the unmodified VB-CABLE package.
+; Single download. Sonaris needs nothing else; the unmodified VB-CABLE package travels along as an option.
 #define Version "0.1.0"
 
 [Setup]
@@ -29,7 +29,8 @@ Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
-Name: "startup"; Description: "Iniciar Sonaris con Windows (en la bandeja)"; Flags: unchecked
+; Only the voice modulator needs it, so it is opt-in. Monitoring works without it.
+Name: "cable"; Description: "Instalar VB-CABLE (solo para enviar la voz modificada a Discord y juegos)"; Flags: unchecked; Check: CableMissing
 
 [Files]
 Source: "..\build\Release\Sonaris.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -40,7 +41,6 @@ Source: "..\third_party\vbcable\package\*"; DestDir: "{app}\vbcable"; Flags: ign
 [Icons]
 Name: "{group}\Sonaris"; Filename: "{app}\Sonaris.exe"
 Name: "{autodesktop}\Sonaris"; Filename: "{app}\Sonaris.exe"; Tasks: desktopicon
-Name: "{commonstartup}\Sonaris"; Filename: "{app}\Sonaris.exe"; Parameters: "--tray"; Tasks: startup
 
 [Run]
 Filename: "{app}\Sonaris.exe"; Description: "{cm:LaunchProgram,Sonaris}"; Flags: postinstall nowait runasoriginaluser skipifsilent; Check: CanLaunch
@@ -51,6 +51,12 @@ Filename: "{app}\Sonaris.exe"; Parameters: "--quit"; RunOnceId: "QuitSonaris"
 [Code]
 var
   CableInstalledNow: Boolean;
+
+{ Service name taken from VB-CABLE's INF. }
+function CableMissing(): Boolean;
+begin
+  Result := not RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\VBAudioVACMME');
+end;
 
 { A freshly installed cable needs a restart, so do not launch yet. }
 function CanLaunch(): Boolean;
@@ -81,13 +87,12 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
 begin
-  if CurStep <> ssPostInstall then exit;
-  if Exec(ExpandConstant('{app}\Sonaris.exe'), '--check-cable', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then exit;
+  if (CurStep <> ssPostInstall) or not WizardIsTaskSelected('cable') then exit;
   WizardForm.StatusLabel.Caption := 'Instalando VB-CABLE (Windows pedirá confirmar el controlador)...';
   if Exec(ExpandConstant('{app}\vbcable\VBCABLE_Setup_x64.exe'), '-i -h', ExpandConstant('{app}\vbcable'), SW_SHOW, ewWaitUntilTerminated, Code) and (Code = 0) then
     CableInstalledNow := True
   else
-    MsgBox('No se pudo instalar VB-CABLE. Puedes hacerlo desde ' + ExpandConstant('{app}\vbcable') + ' o desde www.vb-cable.com.', mbError, MB_OK);
+    MsgBox('No se pudo instalar VB-CABLE. Sonaris funciona igual para monitorizar; puedes instalarlo luego desde la pestaña Modulador.', mbInformation, MB_OK);
 end;
 
 function NeedRestart(): Boolean;

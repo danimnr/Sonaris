@@ -2,9 +2,9 @@
 #include <windows.h>
 
 #include <DispatcherQueue.h>
-#include <avrt.h>
 #include <psapi.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <winrt/Windows.System.h>
 
 #include <cstdio>
@@ -22,48 +22,126 @@ using namespace sonaris;
 namespace {
 
 constexpr wchar_t kControllerClass[] = L"SonarisController";
-constexpr UINT kAudioStatus = WM_APP + 1, kDevicesChanged = WM_APP + 2, kTray = WM_APP + 3, kShow = WM_APP + 4;
-constexpr UINT kRestartTimer = 1;
-constexpr int kHotkeyToggle = 100;
-constexpr UINT kMenuOpen = 1, kMenuToggle = 2, kMenuQuit = 3;
+constexpr UINT kAudioStatus = WM_APP + 1, kDevicesChanged = WM_APP + 2, kTray = WM_APP + 3, kShow = WM_APP + 4,
+               kMinimize = WM_APP + 5;
+constexpr UINT kRetryTimer = 1, kDeviceTimer = 2;
+constexpr int kHotkeyMonitor = 100, kHotkeyModulator = 101;  // voices use 0..kEffectCount-1
+constexpr UINT kMenuOpen = 1, kMenuMonitor = 2, kMenuModulator = 3, kMenuQuit = 4;
 
-// Lives in a hidden window: tray icon, hotkeys and audio survive without a UI.
+// Lives in a hidden window so tray, hotkeys and audio survive without the UI.
 class App {
 public:
     Settings settings;
-    audio::Engine engine{settings.params};
+    audio::Engine engine{settings.params, settings.live};
     audio::DeviceWatcher watcher;
-    bool listen = false;
-    ui::Host host{settings, engine, listen, [this] { ScheduleRestart(50); }, [this] { Changed(); },
-                  [this] { HideWindow(); }, {}};
+    ui::Host host{settings,
+                  engine,
+                  [this](bool on) { SetMonitor(on); },
+                  [this](bool on) { SetModulator(on); },
+                  [this] { ApplyAudio(); },
+                  [this] { Changed(); },
+                  [this] { PostMessageW(hwnd, WM_CLOSE, 0, 0); },
+                  [this] { PostMessageW(hwnd, kMinimize, 0, 0); },
+                  [this] { ConfirmSpeakers(); },
+                  [this] { InstallCable(); },
+                  [this](bool capturing) { capturing ? UnregisterHotkeys() : RegisterHotkeys(); },
+                  {}};
     std::unique_ptr<ui::Window> window;
     HWND hwnd = nullptr;
     UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    std::wstring micInUse, outputInUse;
 
-    void Start(bool hidden) {
+    void Start() {
         settings.Load();
+        // Resuming the monitor into speakers that were never accepted would risk feedback.
+        if (settings.monitorOn && !SafeOutput()) settings.monitorOn = false;
         AddTrayIcon();
         RegisterHotkeys();
         watcher.Start(hwnd, kDevicesChanged);
-        StartAudio();
-        if (!hidden) ShowWindowUi();
+        ApplyAudio();
+        ShowWindowUi();
     }
 
     void Shutdown() {
         window.reset();
         watcher.Stop();
         engine.Stop();
+        UnregisterHotkeys();
         settings.Save();
         NOTIFYICONDATAW icon{sizeof icon, hwnd, 1};
         Shell_NotifyIconW(NIM_DELETE, &icon);
     }
 
-    void StartAudio() {
-        engine.Start({settings.micId, settings.monitorId, listen}, hwnd, kAudioStatus);
+    // ---- audio ------------------------------------------------------------
+
+    void ApplyAudio() {
+        micInUse = settings.monitorOn || settings.modulatorOn ? audio::ResolveDevice(eCapture, settings.micId).id : L"";
+        outputInUse = settings.monitorOn ? audio::ResolveDevice(eRender, settings.outputId).id : L"";
+        engine.Apply(settings.AudioConfig(), hwnd, kAudioStatus);
     }
 
-    // Debounced: a single device change raises several notifications.
-    void ScheduleRestart(UINT ms) { SetTimer(hwnd, kRestartTimer, ms, nullptr); }
+    bool SafeOutput() const {
+        const auto output = audio::ResolveDevice(eRender, settings.outputId);
+        return output.headphones || output.id == settings.speakersAccepted;
+    }
+
+    void SetMonitor(bool on) {
+        if (on && !SafeOutput()) {
+            ShowWindowUi();
+            window->AskSpeakers(audio::ResolveDevice(eRender, settings.outputId).name);
+            return;
+        }
+        settings.monitorOn = on;
+        ApplyAudio();
+        Changed();
+    }
+
+    void ConfirmSpeakers() {
+        settings.speakersAccepted = audio::ResolveDevice(eRender, settings.outputId).id;
+        SetMonitor(true);
+    }
+
+    void SetModulator(bool on) {
+        settings.modulatorOn = on;
+        ApplyAudio();
+        RegisterHotkeys();  // the voice hotkeys only exist while the modulator is on
+        Changed();
+    }
+
+    void InstallCable() {
+        wchar_t path[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        std::wstring folder = path;
+        folder = folder.substr(0, folder.find_last_of(L'\\')) + L"\\vbcable";
+        const std::wstring setup = folder + L"\\VBCABLE_Setup_x64.exe";
+        if (GetFileAttributesW(setup.c_str()) != INVALID_FILE_ATTRIBUTES)
+            ShellExecuteW(hwnd, L"runas", setup.c_str(), nullptr, folder.c_str(), SW_SHOWNORMAL);
+        else
+            ShellExecuteW(hwnd, L"open", L"https://vb-cable.com", nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
+    // Only restart audio when the devices it uses actually changed.
+    void DevicesChanged() {
+        if (engine.running()) {
+            const auto mic = audio::ResolveDevice(eCapture, settings.micId).id;
+            const auto output = settings.monitorOn ? audio::ResolveDevice(eRender, settings.outputId).id : L"";
+            // Headphones unplugged: do not fall back to speakers on our own.
+            if (settings.monitorOn && output != outputInUse && !SafeOutput()) {
+                settings.monitorOn = false;
+                ApplyAudio();
+                settings.Save();
+            } else if (mic != micInUse || output != outputInUse || engine.status() != audio::Status::Running ||
+                       engine.monitorState() == audio::OutputState::Failed ||
+                       (settings.modulatorOn && engine.cableState() != audio::OutputState::Running)) {
+                micInUse = mic;
+                outputInUse = output;
+                engine.Restart();
+            }
+        }
+        if (window) window->Refresh();
+    }
+
+    // ---- UI -----------------------------------------------------------------
 
     void Changed() {
         settings.Save();
@@ -75,9 +153,9 @@ public:
         window->Show();
     }
 
-    void HideWindow() {
-        // Destroyed from a posted message: we are inside the window's own procedure.
-        PostMessageW(hwnd, WM_APP + 5, 0, 0);
+    void Minimize() {
+        window.reset();
+        TrayHint();
     }
 
     void AddTrayIcon() {
@@ -96,28 +174,40 @@ public:
         settings.trayHintShown = true;
         NOTIFYICONDATAW icon{sizeof icon, hwnd, 1};
         icon.uFlags = NIF_INFO;
-        wcscpy_s(icon.szInfoTitle, L"Sonaris sigue funcionando");
-        wcscpy_s(icon.szInfo, L"Está en la bandeja. Clic derecho en el icono para salir.");
+        wcscpy_s(icon.szInfoTitle, L"Sonaris está en la bandeja");
+        wcscpy_s(icon.szInfo, L"Clic derecho en el icono para activar, desactivar o salir.");
         Shell_NotifyIconW(NIM_MODIFY, &icon);
         settings.Save();
     }
 
-    // Ctrl+Alt+digit would collide with AltGr on many layouts, so function keys are used.
+    void UnregisterHotkeys() {
+        for (int i = 0; i < dsp::kEffectCount; ++i) UnregisterHotKey(hwnd, i);
+        UnregisterHotKey(hwnd, kHotkeyMonitor);
+        UnregisterHotKey(hwnd, kHotkeyModulator);
+    }
+
     void RegisterHotkeys() {
-        constexpr UINT modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        UnregisterHotkeys();
         std::wstring failed;
-        for (int i = 0; i < dsp::kEffectCount; ++i)
-            if (!RegisterHotKey(hwnd, i, modifiers, VK_F1 + i)) failed += L" F" + std::to_wstring(i + 1);
-        if (!RegisterHotKey(hwnd, kHotkeyToggle, modifiers, VK_F9)) failed += L" F9";
-        if (!failed.empty()) host.hotkeyWarning = L"Atajos Ctrl+Alt ocupados por otra app:" + failed;
+        const auto add = [&](int id, Hotkey hotkey) {
+            if (hotkey.key && !RegisterHotKey(hwnd, id, hotkey.modifiers | MOD_NOREPEAT, hotkey.key))
+                failed += L" " + HotkeyName(hotkey);
+        };
+        add(kHotkeyMonitor, settings.monitorHotkey);
+        add(kHotkeyModulator, settings.modulatorHotkey);
+        if (settings.modulatorOn)
+            for (int i = 0; i < dsp::kEffectCount; ++i) add(i, {MOD_CONTROL | MOD_ALT, static_cast<UINT>(VK_F1 + i)});
+        host.hotkeyWarning = failed.empty() ? L"" : L"Atajos ocupados por otra app:" + failed;
     }
 
     void TrayMenu() {
         const HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, kMenuOpen, L"Abrir Sonaris");
-        AppendMenuW(menu, MF_STRING | (settings.params.enabled ? MF_CHECKED : 0), kMenuToggle, L"Modulación");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kMenuQuit, L"Salir");
+        AppendMenuW(menu, MF_STRING | (settings.monitorOn ? MF_CHECKED : 0), kMenuMonitor, L"Monitorización");
+        AppendMenuW(menu, MF_STRING | (settings.modulatorOn ? MF_CHECKED : 0), kMenuModulator, L"Modulador de voz");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kMenuQuit, L"Cerrar Sonaris");
         SetMenuDefaultItem(menu, kMenuOpen, FALSE);
         POINT at{};
         GetCursorPos(&at);
@@ -125,13 +215,9 @@ public:
         const UINT chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, hwnd, nullptr);
         DestroyMenu(menu);
         if (chosen == kMenuOpen) ShowWindowUi();
-        if (chosen == kMenuToggle) Toggle();
+        if (chosen == kMenuMonitor) SetMonitor(!settings.monitorOn);
+        if (chosen == kMenuModulator) SetModulator(!settings.modulatorOn);
         if (chosen == kMenuQuit) DestroyWindow(hwnd);
-    }
-
-    void Toggle() {
-        settings.params.enabled = !settings.params.enabled;
-        Changed();
     }
 
     LRESULT Message(UINT message, WPARAM wParam, LPARAM lParam) {
@@ -141,24 +227,24 @@ public:
         }
         switch (message) {
             case kAudioStatus:
-                // A permission change raises no device notification, so poll for both.
-                if (engine.status() == audio::Status::Failed) ScheduleRestart(2000);
-                if (engine.status() == audio::Status::MicDenied) ScheduleRestart(5000);
+                // Permission changes and busy devices raise no notification, so retry.
+                if (engine.status() == audio::Status::Failed || engine.monitorState() == audio::OutputState::Failed)
+                    SetTimer(hwnd, kRetryTimer, 2000, nullptr);
+                else if (engine.status() == audio::Status::MicDenied)
+                    SetTimer(hwnd, kRetryTimer, 5000, nullptr);
                 if (window) window->Refresh();
                 return 0;
-            case kDevicesChanged: ScheduleRestart(500); return 0;
+            case kDevicesChanged: SetTimer(hwnd, kDeviceTimer, 500, nullptr); return 0;
             case WM_TIMER:
-                if (wParam == kRestartTimer) {
-                    KillTimer(hwnd, kRestartTimer);
-                    StartAudio();
-                }
+                KillTimer(hwnd, wParam);
+                if (wParam == kRetryTimer) engine.Restart();
+                if (wParam == kDeviceTimer) DevicesChanged();
                 return 0;
             case WM_HOTKEY:
-                if (wParam == kHotkeyToggle) {
-                    Toggle();
-                } else {
+                if (wParam == kHotkeyMonitor) SetMonitor(!settings.monitorOn);
+                else if (wParam == kHotkeyModulator) SetModulator(!settings.modulatorOn);
+                else {
                     settings.params.effect = static_cast<int>(wParam);
-                    settings.params.enabled = true;
                     Changed();
                 }
                 return 0;
@@ -167,12 +253,9 @@ public:
                 if (LOWORD(lParam) == WM_RBUTTONUP) TrayMenu();
                 return 0;
             case kShow: ShowWindowUi(); return 0;
-            case WM_APP + 5:
-                window.reset();
-                TrayHint();
-                return 0;
+            case kMinimize: Minimize(); return 0;
             case WM_POWERBROADCAST:
-                if (wParam == PBT_APMRESUMEAUTOMATIC) ScheduleRestart(1500);
+                if (wParam == PBT_APMRESUMEAUTOMATIC) SetTimer(hwnd, kRetryTimer, 1500, nullptr);
                 return TRUE;
             case WM_QUERYENDSESSION: settings.Save(); return TRUE;
             case WM_CLOSE: DestroyWindow(hwnd); return 0;
@@ -195,29 +278,69 @@ public:
     }
 };
 
-// Runs the audio path for a while (monitor muted) and writes what happened.
-int Diagnose(const std::wstring& path, int seconds) {
+// ---- diagnostics --------------------------------------------------------------
+
+int ThreadCount() {
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 entry{sizeof entry};
+    int count = 0;
+    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry))
+        if (entry.th32OwnerProcessID == GetCurrentProcessId()) ++count;
+    CloseHandle(snapshot);
+    return count;
+}
+
+double CpuSeconds() {
+    FILETIME created, exited, kernel, user;
+    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+    const auto value = [](FILETIME t) {
+        return (static_cast<uint64_t>(t.dwHighDateTime) << 32 | t.dwLowDateTime) / 1e7;
+    };
+    return value(kernel) + value(user);
+}
+
+// Runs the engine without UI, with the monitor muted, and writes what happened.
+int Diagnose(const std::wstring& path, int seconds, const std::wstring& mode, int latency) {
     dsp::Params params;
     params.effect = static_cast<int>(dsp::Effect::Deep);
-    audio::Engine engine(params);
-    engine.SetMonitorGain(0);
-    engine.Start({{}, {}, true}, nullptr, 0);
+    audio::Live live;
+    live.volume = 0;
+    audio::Engine engine(params, live);
+    audio::Config config;
+    config.monitor = mode == L"monitor" || mode == L"both";
+    config.modulator = mode == L"modulator" || mode == L"both";
+    config.latency = static_cast<audio::Latency>(latency);
+    engine.Apply(config, nullptr, 0);
+
+    Sleep(2000);  // exclude start-up from the CPU figure
+    const double before = CpuSeconds();
     Sleep(seconds * 1000);
-    const auto status = engine.status();
-    const auto& s = engine.stats();
+    const double cpu = (CpuSeconds() - before) / seconds * 100;
+    PROCESS_MEMORY_COUNTERS_EX memory{sizeof memory};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof memory);
+
     FILE* file = nullptr;
     if (_wfopen_s(&file, path.c_str(), L"w") != 0 || !file) return 2;
-    static constexpr const char* names[] = {"Stopped", "Starting", "Running", "NoCable", "NoMic", "MicDenied", "Failed"};
+    static constexpr const char* status[] = {"Stopped", "Starting", "Running", "NoMic", "MicDenied", "Failed"};
+    static constexpr const char* output[] = {"Off", "Running", "Missing", "Failed"};
+    const auto& s = engine.stats();
     std::fprintf(file,
-                 "status=%s\nseconds=%d\ncaptureRate=%u\ncapturePeriod=%u\nrenderPeriod=%u\ncaptured=%llu\n"
-                 "renderedCable=%llu\nrenderedMonitor=%llu\nunderruns=%u\n",
-                 names[static_cast<int>(status)], seconds, s.captureRate.load(), s.capturePeriod.load(),
-                 s.renderPeriod.load(), static_cast<unsigned long long>(s.captured.load()),
-                 static_cast<unsigned long long>(s.renderedCable.load()),
-                 static_cast<unsigned long long>(s.renderedMonitor.load()), s.underruns.load());
+                 "mode=%ls latency=%d seconds=%d\nstatus=%s monitor=%s cable=%s\ncpu_one_core_percent=%.2f\n"
+                 "private_bytes_MB=%.1f\nworking_set_MB=%.1f\nthreads=%d\ncapture rate=%u period=%u buffer=%u "
+                 "lowLatency=%d raw=%d glitches=%u frames=%llu\n",
+                 mode.c_str(), latency, seconds, status[static_cast<int>(engine.status())],
+                 output[static_cast<int>(engine.monitorState())], output[static_cast<int>(engine.cableState())], cpu,
+                 memory.PrivateUsage / 1048576.0, memory.WorkingSetSize / 1048576.0, ThreadCount(),
+                 s.captureRate.load(), s.capturePeriod.load(), s.captureBuffer.load(), s.lowLatency ? 1 : 0,
+                 s.raw ? 1 : 0, s.glitches.load(), static_cast<unsigned long long>(s.captured.load()));
+    for (const auto* o : {&s.monitor, &s.cable})
+        std::fprintf(file, "%s rate=%u period=%u buffer=%u queued=%u underruns=%u overruns=%u frames=%llu\n",
+                     o == &s.monitor ? "monitor" : "cable", o->rate.load(), o->period.load(), o->buffer.load(),
+                     o->queued.load(), o->underruns.load(), o->overruns.load(),
+                     static_cast<unsigned long long>(o->frames.load()));
     std::fclose(file);
     engine.Stop();
-    return status == audio::Status::Running || status == audio::Status::NoCable ? 0 : 1;
+    return 0;
 }
 
 }  // namespace
@@ -228,10 +351,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     const std::wstring command = argc > 1 ? argv[1] : L"";
-    // Used by the installer to decide whether VB-CABLE has to be installed.
-    if (command == L"--check-cable") return audio::FindCableInput().id.empty() ? 1 : 0;
-    if (command == L"--diagnose" && argc > 2) return Diagnose(argv[2], argc > 3 ? _wtoi(argv[3]) : 5);
-
+    if (command == L"--diagnose" && argc > 2)
+        return Diagnose(argv[2], argc > 3 ? _wtoi(argv[3]) : 8, argc > 4 ? argv[4] : L"monitor",
+                        argc > 5 ? _wtoi(argv[5]) : 0);
     if (command == L"--quit") {
         if (const HWND running = FindWindowW(kControllerClass, nullptr)) PostMessageW(running, WM_CLOSE, 0, 0);
         return 0;
@@ -261,7 +383,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     RegisterClassW(&wc);
     // A real (hidden) top-level window, so it receives TaskbarCreated and power broadcasts.
     CreateWindowExW(0, kControllerClass, L"Sonaris", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, instance, app.get());
-    app->Start(command == L"--tray");
+    app->Start();
 
     MSG message;
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

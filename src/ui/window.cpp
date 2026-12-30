@@ -15,9 +15,9 @@ namespace sonaris::ui {
 namespace {
 
 constexpr float kWidth = 720, kHeight = 500;
-constexpr float kCardW = 212, kCardH = 150, kGap = 16, kGridX = 26, kGridY = 92;
+constexpr float kCardW = 212, kCardH = 136, kGap = 16, kGridX = 26, kGridY = 152;
 constexpr Rect kHero{24, 72, 672, 132};
-constexpr UINT kMeterTimer = 1;
+constexpr UINT kMeterTimer = 1, kInfoTimer = 2;
 constexpr wchar_t kClass[] = L"SonarisWindow";
 constexpr const wchar_t* kIcons[dsp::kEffectCount] = {L"\uE720", L"\uE74B", L"\uE74A", L"\uE99A", L"\uEC05", L"\uE8EE"};
 
@@ -62,6 +62,12 @@ struct Item {
     std::function<void(int)> step;
 };
 
+// A container and the interactive items drawn in it.
+struct Layer {
+    wuc::ContainerVisual visual{nullptr};
+    std::vector<Item> items;
+};
+
 struct Card {
     wuc::ContainerVisual root{nullptr};
     wuc::SpriteVisual selected{nullptr};  // accent layer, crossfaded over the normal one
@@ -73,7 +79,14 @@ struct Toggle {
     Gfx::Shape track, knob;
 };
 
-enum class Page { Home, Detail, Settings };
+// Text that is repainted only when it changes.
+struct Caption {
+    wuc::SpriteVisual visual{nullptr};
+    std::wstring text;
+};
+
+enum class Page { Home, Detail, Settings, Info, Confirm };
+enum Tab { kMonitorTab, kModulatorTab };
 
 }  // namespace
 
@@ -84,34 +97,59 @@ struct Window::Impl {
     Theme theme{};
     bool transparency = true, batterySaver = false;
 
-    wuc::ContainerVisual root{nullptr}, home{nullptr}, overlay{nullptr};
-    wuc::SpriteVisual background{nullptr}, status{nullptr}, meter{nullptr}, blur{nullptr}, tint{nullptr};
+    wuc::ContainerVisual root{nullptr};
+    wuc::SpriteVisual background{nullptr}, blur{nullptr}, tint{nullptr};
     Gfx::Shape focusRing;
+    Layer header, tabs[2], overlay;
+    int tab = kMonitorTab;
+
+    // Monitor tab
+    Toggle monitorToggle;
+    wuc::SpriteVisual monitorGlow{nullptr}, meter{nullptr};
+    Caption monitorText;
+    std::wstring devices;  // signature of what the selectors list
+
+    // Modulator tab
     Card cards[dsp::kEffectCount];
-    Toggle power;
+    Toggle modulatorToggle;
+    Caption modulatorText;
+    wuc::ContainerVisual installButton{nullptr};
+
+    wuc::Visual tabThumb{nullptr};
+    Caption info[8];
 
     Page page = Page::Home;
     int detail = 0;
-    std::vector<Item> homeItems, overlayItems;
+    std::vector<Item> homeItems;
     Gfx::Shape hero;
     wuc::SpriteVisual heroIcon{nullptr}, heroTitle{nullptr}, heroText{nullptr};
 
+    int capturing = 0;  // 1 monitor hotkey, 2 modulator hotkey
+    Caption captureText[2];
+
     int hovered = -1, pressed = -1, focused = -1;
-    bool keyboard = false, tracking = false;
+    bool keyboard = false, tracking = false, metering = false;
     float level = 0, shownLevel = -1;
-    audio::Status shownStatus = audio::Status::Stopped;
-    int shownEffect = -1;
-    bool shownEnabled = false;
+    int shownState = -1;
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
 
     explicit Impl(Host& h) : host(h) {}
 
-    std::vector<Item>& items() { return page == Page::Home ? homeItems : overlayItems; }
+    std::vector<Item>& items() { return page == Page::Home ? homeItems : overlay.items; }
+    Settings& settings() { return host.settings; }
     dsp::Params& params() { return host.settings.params; }
 
     // ---- building blocks ------------------------------------------------
 
-    wuc::SpriteVisual Label(Rect box, std::wstring text, Font font, Color color, Align align = Align::Left,
+    void Add(wuc::ContainerVisual const& parent, wuc::Visual const& child) { parent.Children().InsertAtTop(child); }
+
+    wuc::ContainerVisual Container() {
+        auto visual = gfx.compositor().CreateContainerVisual();
+        visual.Size({kWidth, kHeight});
+        return visual;
+    }
+
+    wuc::SpriteVisual Label(Rect box, std::wstring const& text, Font font, Color color, Align align = Align::Left,
                             float oversample = 1.f) {
         auto visual = gfx.Surface(box.Size(), [&](ID2D1DeviceContext* dc) {
             gfx.Text(dc, text, {0, 0, box.w, box.h}, font, color, align);
@@ -120,15 +158,38 @@ struct Window::Impl {
         return visual;
     }
 
-    void Add(wuc::ContainerVisual const& parent, wuc::Visual const& child) { parent.Children().InsertAtTop(child); }
+    Caption MakeCaption(wuc::ContainerVisual const& parent, Rect box) {
+        Caption caption{Label(box, L"", Font::Caption, theme.muted), L""};
+        Add(parent, caption.visual);
+        return caption;
+    }
 
-    void IconButton(wuc::ContainerVisual const& parent, std::vector<Item>& list, Rect box, const wchar_t* glyph,
-                    std::function<void()> action) {
-        auto bg = gfx.Rounded(box.Size(), {0.5f, 0.5f, box.w - 1, box.h - 1}, 11, theme.card, theme.stroke);
+    void SetCaption(Caption& caption, std::wstring const& text, Color color, Font font = Font::Caption,
+                    Align align = Align::Left) {
+        const std::wstring key = text + static_cast<wchar_t>(color.R) + static_cast<wchar_t>(color.G);
+        if (!caption.visual || caption.text == key) return;
+        caption.text = key;
+        const float2 size = caption.visual.Size();
+        gfx.Repaint(caption.visual, [&](ID2D1DeviceContext* dc) {
+            gfx.Text(dc, text, {0, 0, size.x, size.y}, font, color, align);
+        });
+    }
+
+    wuc::Visual Panel(wuc::ContainerVisual const& parent, Rect box, float radius = 16) {
+        auto shape = gfx.Rounded(box.Size(), {0.5f, 0.5f, box.w - 1, box.h - 1}, radius, theme.card, theme.stroke);
+        shape.visual.Offset({box.x, box.y, 0});
+        Add(parent, shape.visual);
+        return shape.visual;
+    }
+
+    void Button(Layer& layer, Rect box, std::wstring const& text, std::function<void()> action, bool primary = false,
+                Font font = Font::Body) {
+        auto bg = gfx.Rounded(box.Size(), {0.5f, 0.5f, box.w - 1, box.h - 1}, 11, primary ? theme.accent : theme.card,
+                              theme.stroke);
         bg.visual.Offset({box.x, box.y, 0});
-        Add(parent, bg.visual);
-        Add(parent, Label(box, glyph, Font::Icon, theme.text, Align::Center));
-        list.push_back({box, [action](float) { action(); }, {}, {}, {}, {}});
+        Add(layer.visual, bg.visual);
+        Add(layer.visual, Label(box, text, font, primary ? theme.onAccent : theme.text, Align::Center));
+        layer.items.push_back({box, [action](float) { action(); }, {}, {}, {}, {}});
     }
 
     Toggle MakeToggle(wuc::ContainerVisual const& parent, float x, float y, bool on) {
@@ -148,20 +209,21 @@ struct Window::Impl {
         gfx.Bounce(t.knob.visual, L"Offset", float3{at.x + (on ? 25.f : 3.f), at.y + 3, 0}, 260);
     }
 
-    void ToggleRow(float y, const wchar_t* text, std::function<bool()> get, std::function<void(bool)> set) {
-        Add(overlay, Label({48, y, 400, 36}, text, Font::Body, theme.text));
-        const Toggle t = MakeToggle(overlay, 628, y + 7, get());
+    void ToggleRow(Layer& layer, float y, const wchar_t* text, std::function<bool()> get,
+                   std::function<void(bool)> set) {
+        Add(layer.visual, Label({48, y, 400, 36}, text, Font::Body, theme.text));
+        const Toggle t = MakeToggle(layer.visual, 628, y + 7, get());
         const auto flip = [this, t, get, set] {
             const bool on = !get();
             set(on);
             SetToggle(t, on);
             host.changed();
         };
-        overlayItems.push_back({{36, y, 648, 36}, [flip](float) { flip(); }, {}, {}, {}, [flip](int) { flip(); }});
+        layer.items.push_back({{36, y, 648, 36}, [flip](float) { flip(); }, {}, {}, {}, [flip](int) { flip(); }});
     }
 
-    void SliderRow(float y, float height, std::wstring name, std::wstring unit, float min, float max, float step,
-                   std::function<float()> get, std::function<void(float)> set) {
+    void SliderRow(Layer& layer, float y, float height, std::wstring name, std::wstring unit, float min, float max,
+                   float step, std::function<float()> get, std::function<void(float)> set) {
         constexpr float kTrackX = 300, kTrackW = 252;  // the value text starts further right
         const float middle = y + height / 2;
         const auto value = [this, name, unit, step](float v) {
@@ -174,7 +236,7 @@ struct Window::Impl {
         };
         auto label = gfx.Surface({624, 24}, value(get()));
         label.Offset({48, middle - 12, 0});
-        Add(overlay, label);
+        Add(layer.visual, label);
 
         auto track = gfx.Rounded({kTrackW, 4}, {0, 0, kTrackW, 4}, 2, theme.track);
         track.visual.Offset({kTrackX, middle - 2, 0});
@@ -184,9 +246,9 @@ struct Window::Impl {
         fill.visual.Offset({kTrackX, middle - 2, 0});
         auto knob = gfx.Rounded({16, 16}, {1, 1, 14, 14}, 7, theme.onAccent, theme.accent, 2);
         knob.visual.Offset({kTrackX + at - 8, middle - 8, 0});
-        Add(overlay, track.visual);
-        Add(overlay, fill.visual);
-        Add(overlay, knob.visual);
+        Add(layer.visual, track.visual);
+        Add(layer.visual, fill.visual);
+        Add(layer.visual, knob.visual);
 
         const auto apply = [=, this](float v, int ms) {
             v = std::clamp(min + std::round((v - min) / step) * step, min, max);
@@ -205,12 +267,12 @@ struct Window::Impl {
             apply(get() + dir * step, 120);
             host.changed();
         };
-        overlayItems.push_back(std::move(item));
+        layer.items.push_back(std::move(item));
     }
 
-    void SelectorRow(float y, const wchar_t* name, std::vector<std::wstring> options, int current,
+    void SelectorRow(Layer& layer, float y, const wchar_t* name, std::vector<std::wstring> options, int current,
                      std::function<void(int)> set) {
-        Add(overlay, Label({48, y, 200, 36}, name, Font::Body, theme.text));
+        Add(layer.visual, Label({48, y, 200, 36}, name, Font::Body, theme.text));
         auto index = std::make_shared<int>(current);
         auto names = std::make_shared<std::vector<std::wstring>>(std::move(options));
         const auto paint = [this, index, names](ID2D1DeviceContext* dc) {
@@ -219,12 +281,10 @@ struct Window::Impl {
             gfx.Text(dc, L"\uE76C", {340, 0, 24, 32}, Font::Icon, theme.muted, Align::Center);
         };
         const Rect box{300, y + 2, 372, 32};
-        auto bg = gfx.Rounded(box.Size(), {0.5f, 0.5f, box.w - 1, box.h - 1}, 8, theme.card, theme.stroke);
-        bg.visual.Offset({box.x, box.y, 0});
+        Panel(layer.visual, box, 9);
         auto text = gfx.Surface(box.Size(), paint);
         text.Offset({box.x, box.y, 0});
-        Add(overlay, bg.visual);
-        Add(overlay, text);
+        Add(layer.visual, text);
         const auto move = [this, index, names, text, paint, set](int dir) {
             const int count = static_cast<int>(names->size());
             if (count < 2) return;
@@ -235,11 +295,10 @@ struct Window::Impl {
             set(*index);
             host.changed();
         };
-        overlayItems.push_back(
-            {box, [move, box](float x) { move(x < box.w / 3 ? -1 : 1); }, {}, {}, {}, move});
+        layer.items.push_back({box, [move, box](float x) { move(x < box.w / 3 ? -1 : 1); }, {}, {}, {}, move});
     }
 
-    // ---- home -------------------------------------------------------------
+    // ---- window content ---------------------------------------------------
 
     void Build() {
         theme = ReadTheme();
@@ -250,6 +309,7 @@ struct Window::Impl {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
         gfx.animations = animations != FALSE;
         gfx.SetScale(GetDpiForWindow(hwnd) / 96.f);
+        CancelCapture();
 
         auto const& c = gfx.compositor();
         root = c.CreateContainerVisual();
@@ -266,49 +326,19 @@ struct Window::Impl {
         glow({-220, -260, 620, 520}, {92, 109, 46, 235});
         glow({380, 120, 560, 520}, {64, 155, 110, 250});
         glow({60, 330, 520, 360}, {48, 74, 34, 210});
-        home = c.CreateContainerVisual();
-        home.Size({kWidth, kHeight});
-        Add(root, home);
-        overlay = nullptr;
+
+        overlay = {};
         page = Page::Home;
-        homeItems.clear();
-        overlayItems.clear();
         hovered = pressed = focused = -1;
-
-        auto logo = gfx.Surface({80, 45}, [&](ID2D1DeviceContext* dc) { gfx.Image(dc, IDR_LOGO, {0, 0, 80, 45}); });
-        logo.Offset({22, 18, 0});
-        Add(home, logo);
-        Add(home, Label({112, 16, 300, 32}, L"Sonaris", Font::Title, theme.text));
-        status = gfx.Surface({430, 20}, [](ID2D1DeviceContext*) {});
-        status.Offset({112, 48, 0});
-        Add(home, status);
-
-        Add(home, Label({494, 30, 90, 22}, L"Modulación", Font::Body, theme.muted, Align::Right));
-        power = MakeToggle(home, 596, 30, params().enabled);
-        const auto flip = [this] {
-            params().enabled = !params().enabled;
-            host.changed();
-        };
-        homeItems.push_back({{590, 24, 56, 34}, [flip](float) { flip(); }, {}, {}, {}, [flip](int) { flip(); }});
-        IconButton(home, homeItems, {660, 23, 36, 36}, L"\uE713", [this] { OpenSettings(); });
-
-        for (int i = 0; i < dsp::kEffectCount; ++i) BuildCard(i);
-
-        Add(home, Label({26, 420, 300, 18}, L"NIVEL DE SALIDA", Font::Section, theme.muted));
-        auto groove = gfx.Rounded({668, 6}, {0, 0, 668, 6}, 3, theme.track);
-        groove.visual.Offset({26, 444, 0});
-        Add(home, groove.visual);
-        meter = c.CreateSpriteVisual();
-        meter.Size({668, 6});
-        meter.Offset({26, 444, 0});
-        const auto level_brush = c.CreateLinearGradientBrush();
-        level_brush.ColorStops().Append(c.CreateColorGradientStop(0, theme.accentDeep));
-        level_brush.ColorStops().Append(c.CreateColorGradientStop(1, theme.accentText));
-        meter.Brush(level_brush);
-        meter.Scale({0, 1, 1});
-        Add(home, meter);
-        Add(home, Label({26, 462, 668, 20}, L"Ctrl+Alt+F1…F6 cambia de voz  ·  Ctrl+Alt+F9 activa o desactiva",
-                        Font::Caption, theme.muted, Align::Center));
+        BuildHeader();
+        BuildMonitor();
+        BuildModulator();
+        for (int i = 0; i < 2; ++i) {
+            tabs[i].visual.Opacity(i == tab ? 1.f : 0.f);
+            tabs[i].visual.IsVisible(i == tab);
+            Add(root, tabs[i].visual);
+        }
+        CollectItems();
 
         focusRing = gfx.Rounded({kWidth, kHeight}, {0, 0, 0, 0}, 10, {0, 0, 0, 0}, theme.accent, 2);
         focusRing.visual.Opacity(0);
@@ -316,18 +346,125 @@ struct Window::Impl {
 
         gfx.SetRoot(root);
         ApplyBackdrop();
-        shownEffect = -1;
-        shownStatus = audio::Status::Stopped;
-        shownEnabled = !params().enabled;
+        shownState = -1;
         shownLevel = -1;
         Refresh();
+    }
+
+    void BuildHeader() {
+        header = {Container(), {}};
+        Add(root, header.visual);
+        auto logo = gfx.Surface({80, 45}, [&](ID2D1DeviceContext* dc) { gfx.Image(dc, IDR_LOGO, {0, 0, 80, 45}); });
+        logo.Offset({22, 18, 0});
+        Add(header.visual, logo);
+        Add(header.visual, Label({112, 24, 220, 34}, L"Sonaris", Font::Title, theme.text));
+
+        // Segmented tabs: the thumb slides between them.
+        constexpr Rect bar{384, 24, 264, 34};
+        Panel(header.visual, bar, 17);
+        auto thumb = gfx.Rounded({130, 30}, {0, 0, 130, 30}, 15, theme.accent);
+        gfx.Gradient(thumb, theme.accentLight, theme.accentDeep);
+        thumb.visual.Offset({bar.x + 2 + tab * 130.f, bar.y + 2, 0});
+        tabThumb = thumb.visual;
+        Add(header.visual, thumb.visual);
+        const wchar_t* names[] = {L"Monitor", L"Modulador"};
+        for (int i = 0; i < 2; ++i) {
+            const Rect box{bar.x + 2 + i * 130.f, bar.y + 2, 130, 30};
+            Add(header.visual, Label(box, names[i], Font::Body, theme.text, Align::Center));
+            header.items.push_back({box, [this, i](float) { ShowTab(i); }, {}, {}, {}, {}});
+        }
+        Button(header, {660, 23, 36, 36}, L"\uE713", [this] { OpenSettings(); }, false, Font::Icon);
+    }
+
+    std::wstring DeviceSignature() const {
+        std::wstring signature = settings_ref().micId + L"|" + settings_ref().outputId + L"|";
+        for (const EDataFlow flow : {eCapture, eRender})
+            for (const auto& d : audio::ListDevices(flow)) signature += d.id;
+        return signature;
+    }
+    Settings const& settings_ref() const { return host.settings; }
+
+    void DeviceRow(Layer& layer, float y, const wchar_t* name, EDataFlow flow, std::wstring& chosen) {
+        std::vector<std::wstring> names{L"Predeterminado de Windows"}, ids{L""};
+        for (auto& d : audio::ListDevices(flow))
+            if (!audio::IsCableName(d.name)) names.push_back(d.name), ids.push_back(d.id);
+        const auto found = std::find(ids.begin(), ids.end(), chosen);
+        const int current = found == ids.end() ? 0 : static_cast<int>(found - ids.begin());
+        SelectorRow(layer, y, name, names, current, [this, ids, &chosen, flow](int i) {
+            chosen = ids[i];
+            // Picking speakers while monitoring asks first.
+            if (flow == eRender && settings().monitorOn) {
+                host.setMonitor(false);
+                host.setMonitor(true);
+            } else {
+                host.applyAudio();
+            }
+        });
+    }
+
+    void BuildMonitor() {
+        Layer& layer = tabs[kMonitorTab];
+        layer = {Container(), {}};
+        const bool on = settings().monitorOn;
+        devices = DeviceSignature();
+
+        constexpr Rect card{24, 80, 672, 92};
+        Panel(layer.visual, card, 18);
+        auto glow = gfx.Rounded(card.Size(), {0, 0, card.w, card.h}, 18, theme.accent);
+        gfx.Gradient(glow, WithAlpha(theme.accentLight, 0.55f), WithAlpha(theme.accentDeep, 0.25f));
+        monitorGlow = gfx.compositor().CreateSpriteVisual();
+        monitorGlow.Offset({card.x, card.y, 0});
+        monitorGlow.Size(card.Size());
+        monitorGlow.Children().InsertAtTop(glow.visual);
+        monitorGlow.Opacity(on ? 1.f : 0.f);
+        Add(layer.visual, monitorGlow);
+        Add(layer.visual, Label({48, 98, 400, 30}, L"Monitorización", Font::BodyStrong, theme.text));
+        monitorText = MakeCaption(layer.visual, {48, 130, 540, 22});
+        monitorToggle = MakeToggle(layer.visual, 628, 115, on);
+        const auto flip = [this] { host.setMonitor(!settings().monitorOn); };
+        layer.items.push_back({card, [flip](float) { flip(); }, {}, {}, {}, [flip](int) { flip(); }});
+
+        Panel(layer.visual, {24, 184, 672, 180});
+        DeviceRow(layer, 192, L"Micrófono", eCapture, settings().micId);
+        DeviceRow(layer, 234, L"Auriculares", eRender, settings().outputId);
+        SliderRow(layer, 276, 36, L"Volumen de tu voz", L"%", 0, 100, 5,
+                  [this] { return std::round(settings().live.volume.load() * 100); },
+                  [this](float v) { settings().live.volume = v / 100; });
+        if (settings().modulatorOn) {
+            SelectorRow(layer, 318, L"Te escuchas con", {L"Voz original", L"Voz modificada"},
+                        settings().live.monitorModified ? 1 : 0,
+                        [this](int i) { settings().live.monitorModified = i == 1; });
+        } else {
+            Add(layer.visual, Label({48, 318, 200, 36}, L"Te escuchas con", Font::Body, theme.text));
+            Add(layer.visual, Label({300, 318, 372, 36}, L"Voz original (sin efectos)", Font::Body, theme.muted,
+                                    Align::Center));
+        }
+
+        Add(layer.visual, Label({26, 382, 400, 18}, L"NIVEL DEL MICRÓFONO", Font::Section, theme.muted));
+        Panel(layer.visual, {26, 406, 668, 8}, 4);
+        meter = gfx.compositor().CreateSpriteVisual();
+        meter.Size({668, 8});
+        meter.Offset({26, 406, 0});
+        const auto brush = gfx.compositor().CreateLinearGradientBrush();
+        brush.ColorStops().Append(gfx.compositor().CreateColorGradientStop(0, theme.accentDeep));
+        brush.ColorStops().Append(gfx.compositor().CreateColorGradientStop(1, theme.accentText));
+        meter.Brush(brush);
+        meter.Scale({0, 1, 1});
+        Add(layer.visual, meter);
+        shownLevel = -1;
+
+        Add(layer.visual, Label({26, 440, 668, 20},
+                                HotkeyName(settings().monitorHotkey) + L" activa o desactiva la monitorización",
+                                Font::Caption, theme.muted, Align::Center));
+        Add(layer.visual, Label({26, 462, 668, 20}, L"Cerrar la ventana sale de Sonaris · minimizar lo deja en la bandeja",
+                                Font::Caption, theme.muted, Align::Center));
     }
 
     wuc::SpriteVisual CardFace(int i, bool selected) {
         const auto& spec = dsp::Spec(i);
         const Color fg = selected ? theme.onAccent : theme.text;
         const Color sub = selected ? WithAlpha(theme.onAccent, 0.85f) : theme.muted;
-        auto face = gfx.Surface({kCardW, kCardH}, [&](ID2D1DeviceContext* dc) {
+        return gfx.Surface({kCardW, kCardH}, [&](ID2D1DeviceContext* dc) {
             if (selected) {
                 const auto color = [](Color c) { return D2D1::ColorF(c.R / 255.f, c.G / 255.f, c.B / 255.f); };
                 const D2D1_GRADIENT_STOP stops[] = {{0, color(theme.accentLight)}, {1, color(theme.accentDeep)}};
@@ -340,14 +477,13 @@ struct Window::Impl {
             winrt::com_ptr<ID2D1SolidColorBrush> tile;
             dc->CreateSolidColorBrush(selected ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(0x8B5CF6, 0.18f),
                                       tile.put());
-            dc->FillRoundedRectangle({{kCardW / 2 - 26, 18, kCardW / 2 + 26, 70}, 15, 15}, tile.get());
-            gfx.Text(dc, kIcons[i], {0, 18, kCardW, 52}, Font::IconLarge, selected ? theme.onAccent : theme.accentText,
+            dc->FillRoundedRectangle({{kCardW / 2 - 26, 14, kCardW / 2 + 26, 66}, 15, 15}, tile.get());
+            gfx.Text(dc, kIcons[i], {0, 14, kCardW, 52}, Font::IconLarge, selected ? theme.onAccent : theme.accentText,
                      Align::Center);
-            gfx.Text(dc, spec.name, {0, 82, kCardW, 24}, Font::BodyStrong, fg, Align::Center);
-            gfx.Text(dc, spec.description, {8, 108, kCardW - 16, 18}, Font::Caption, sub, Align::Center);
+            gfx.Text(dc, spec.name, {0, 76, kCardW, 24}, Font::BodyStrong, fg, Align::Center);
+            gfx.Text(dc, spec.description, {8, 102, kCardW - 16, 18}, Font::Caption, sub, Align::Center);
             if (spec.paramCount) gfx.Text(dc, L"\uE712", {kCardW - 40, 6, 32, 24}, Font::Icon, sub, Align::Center);
         }, 1.15f);
-        return face;
     }
 
     wuc::SpriteVisual IconTile(Rect box, int i, Color fg, Color fill) {
@@ -362,7 +498,38 @@ struct Window::Impl {
         return visual;
     }
 
-    void BuildCard(int i) {
+    void BuildModulator() {
+        Layer& layer = tabs[kModulatorTab];
+        layer = {Container(), {}};
+        constexpr Rect bar{24, 76, 672, 60};
+        Panel(layer.visual, bar);
+        Add(layer.visual, Label({48, 82, 300, 26}, L"Modulador de voz", Font::BodyStrong, theme.text));
+        modulatorText = MakeCaption(layer.visual, {48, 108, 410, 20});
+        modulatorToggle = MakeToggle(layer.visual, 628, 95, settings().modulatorOn);
+        const auto flip = [this] { host.setModulator(!settings().modulatorOn); };
+        layer.items.push_back({{590, 82, 100, 48}, [flip](float) { flip(); }, {}, {}, {}, [flip](int) { flip(); }});
+
+        // Offered only when the modulator is on and the cable is missing.
+        installButton = Container();
+        constexpr Rect install{464, 90, 144, 32};
+        auto bg = gfx.Rounded(install.Size(), {0, 0, install.w, install.h}, 11, theme.accent);
+        bg.visual.Offset({install.x, install.y, 0});
+        Add(installButton, bg.visual);
+        Add(installButton, Label(install, L"Instalar VB-CABLE", Font::Body, theme.onAccent, Align::Center));
+        installButton.IsVisible(false);
+        Add(layer.visual, installButton);
+        layer.items.push_back({install, [this](float) {
+            if (installButton.IsVisible()) host.installCable();
+        }, {}, {}, {}, {}});
+
+        for (int i = 0; i < dsp::kEffectCount; ++i) BuildCard(layer, i);
+        Add(layer.visual, Label({26, 456, 668, 20},
+                                L"Ctrl+Alt+F1…F6 cambia de voz  ·  " + HotkeyName(settings().modulatorHotkey) +
+                                    L" activa el modulador",
+                                Font::Caption, theme.muted, Align::Center));
+    }
+
+    void BuildCard(Layer& layer, int i) {
         Card& card = cards[i];
         card.rect = {kGridX + (i % 3) * (kCardW + kGap), kGridY + (i / 3) * (kCardH + kGap), kCardW, kCardH};
         card.scale = 1;
@@ -377,7 +544,7 @@ struct Window::Impl {
         card.selected.Opacity(0);
         Add(card.root, normal);
         Add(card.root, card.selected);
-        Add(home, card.root);
+        Add(layer.visual, card.root);
 
         const bool adjustable = dsp::Spec(i).paramCount > 0;
         Item item;
@@ -387,16 +554,49 @@ struct Window::Impl {
             Select(i);
         };
         if (adjustable) item.secondary = [this, i] { OpenDetail(i); };
-        homeItems.push_back(item);
+        layer.items.push_back(item);
         if (adjustable)
-            homeItems.push_back({{card.rect.x + kCardW - 40, card.rect.y + 4, 36, 30},
-                                 [this, i](float) { OpenDetail(i); }, {}, {}, {}, {}});
+            layer.items.push_back({{card.rect.x + kCardW - 40, card.rect.y + 4, 36, 30},
+                                   [this, i](float) { OpenDetail(i); }, {}, {}, {}, {}});
     }
 
     void Select(int effect) {
         params().effect = effect;
-        params().enabled = true;
         host.changed();
+    }
+
+    void CollectItems() {
+        homeItems = header.items;
+        homeItems.insert(homeItems.end(), tabs[tab].items.begin(), tabs[tab].items.end());
+    }
+
+    // Crossfade between the two tabs.
+    void ShowTab(int next) {
+        if (next == tab) return;
+        Magnify(-1, -1);
+        const auto leaving = tabs[tab].visual;
+        tab = next;
+        CollectItems();
+        hovered = pressed = focused = -1;
+        ShowFocus();
+        gfx.Move(tabThumb, L"Offset", float3{386 + tab * 130.f, 26, 0}, 320);
+        tabs[tab].visual.IsVisible(true);
+        gfx.Move(tabs[tab].visual, L"Opacity", 1.f, 260);
+        After([&] { gfx.Move(leaving, L"Opacity", 0.f, 200); }, [this, leaving] {
+            if (leaving != tabs[tab].visual) leaving.IsVisible(false);
+        });
+    }
+
+    void RebuildMonitor() {
+        const auto old = tabs[kMonitorTab].visual;
+        BuildMonitor();
+        const auto visual = tabs[kMonitorTab].visual;
+        visual.Opacity(tab == kMonitorTab ? 1.f : 0.f);
+        visual.IsVisible(tab == kMonitorTab);
+        root.Children().InsertAbove(visual, old);
+        root.Children().Remove(old);
+        CollectItems();
+        shownState = -1;
     }
 
     void Magnify(float x, float y) {
@@ -405,10 +605,10 @@ struct Window::Impl {
         for (int i = 0; i < dsp::kEffectCount; ++i) {
             Card& card = cards[i];
             float target = 1;
-            if (x >= 0) {
+            if (x >= 0 && tab == kModulatorTab) {
                 const float d = std::hypot(x - card.rect.x - kCardW / 2, y - card.rect.y - kCardH / 2);
-                const float k = std::max(0.f, 1 - d / 230);
-                target = 1 + 0.12f * k * k;
+                const float k = std::max(0.f, 1 - d / 220);
+                target = 1 + 0.11f * k * k;
             }
             if (target > best) best = target, nearest = i;
             if (std::fabs(target - card.scale) > 0.003f || (target == 1 && card.scale != 1)) {
@@ -417,19 +617,20 @@ struct Window::Impl {
             }
         }
         if (nearest >= 0) {
-            home.Children().Remove(cards[nearest].root);
-            Add(home, cards[nearest].root);
+            const auto layer = tabs[kModulatorTab].visual;
+            layer.Children().Remove(cards[nearest].root);
+            Add(layer, cards[nearest].root);
         }
     }
 
     // ---- overlays -------------------------------------------------------
 
-    float BlurRadius() const {
-        return host.settings.blur && transparency && !batterySaver ? host.settings.blurRadius : 0.f;
+    float BlurRadius() {
+        return settings().blur && transparency && !batterySaver ? settings().blurRadius : 0.f;
     }
-    Color TintColor() const {
-        const bool glass = host.settings.blur && transparency && !batterySaver;
-        return WithAlpha(theme.base, glass ? host.settings.tint / 100 : 0.97f);
+    Color TintColor() {
+        const bool glass = settings().blur && transparency && !batterySaver;
+        return WithAlpha(theme.base, glass ? settings().tint / 100 : 0.97f);
     }
 
     void CreateOverlay(Page which) {
@@ -438,28 +639,34 @@ struct Window::Impl {
         page = which;
         hovered = pressed = focused = -1;
         ShowFocus();
-        overlay = gfx.compositor().CreateContainerVisual();
-        overlay.Size({kWidth, kHeight});
+        overlay = {Container(), {}};
         blur = nullptr;
         if (transparency && !batterySaver) {
             blur = gfx.Blur({kWidth, kHeight}, 0);
-            Add(overlay, blur);
+            Add(overlay.visual, blur);
             gfx.Move(blur.Brush().Properties(), L"Blur.BlurAmount", BlurRadius(), 280);
         }
         tint = gfx.compositor().CreateSpriteVisual();
         tint.Size({kWidth, kHeight});
         tint.Brush(gfx.compositor().CreateColorBrush(TintColor()));
-        Add(overlay, tint);
-        overlay.Opacity(0);
-        root.Children().InsertBelow(overlay, focusRing.visual);
-        gfx.Move(overlay, L"Opacity", 1.f, 220);
+        Add(overlay.visual, tint);
+        overlay.visual.Opacity(0);
+        root.Children().InsertBelow(overlay.visual, focusRing.visual);
+        gfx.Move(overlay.visual, L"Opacity", 1.f, 220);
     }
 
     void RemoveOverlay() {
-        if (overlay) root.Children().Remove(overlay);
-        overlay = nullptr;
-        overlayItems.clear();
-        for (auto& card : cards) card.root.IsVisible(true);
+        CancelCapture();
+        KillTimer(hwnd, kInfoTimer);
+        if (overlay.visual) root.Children().Remove(overlay.visual);
+        overlay = {};
+        for (auto& card : cards)
+            if (card.root) card.root.IsVisible(true);
+    }
+
+    void BackButton(const wchar_t* title) {
+        Button(overlay, {24, 18, 36, 36}, L"\uE72B", [this] { Back(); }, false, Font::Icon);
+        Add(overlay.visual, Label({72, 18, 400, 36}, title, Font::Title, theme.text));
     }
 
     void OpenDetail(int i) {
@@ -475,22 +682,22 @@ struct Window::Impl {
         // Shared elements: the card's surface, icon and texts travel to the header.
         hero = gfx.Rounded({kWidth, kHeight}, from, 18, theme.accent);
         gfx.Gradient(hero, theme.accentLight, theme.accentDeep);
-        Add(overlay, hero.visual);
+        Add(overlay.visual, hero.visual);
         const float cx = card.rect.x + kCardW / 2;
-        heroIcon = IconTile({cx - 26, card.rect.y + 18, 52, 52}, i, theme.onAccent, {40, 255, 255, 255});
+        heroIcon = IconTile({cx - 26, card.rect.y + 14, 52, 52}, i, theme.onAccent, {40, 255, 255, 255});
         heroIcon.CenterPoint({26, 26, 0});
-        heroTitle = Label({card.rect.x, card.rect.y + 82, kCardW, 24}, spec.name, Font::BodyStrong, theme.onAccent,
+        heroTitle = Label({card.rect.x, card.rect.y + 76, kCardW, 24}, spec.name, Font::BodyStrong, theme.onAccent,
                           Align::Center, 1.3f);
         heroTitle.CenterPoint({kCardW / 2, 12, 0});
-        heroText = Label({card.rect.x, card.rect.y + 108, kCardW, 18}, spec.description, Font::Caption,
+        heroText = Label({card.rect.x, card.rect.y + 102, kCardW, 18}, spec.description, Font::Caption,
                          WithAlpha(theme.onAccent, 0.85f), Align::Center);
-        Add(overlay, heroIcon);
-        Add(overlay, heroTitle);
-        Add(overlay, heroText);
+        Add(overlay.visual, heroIcon);
+        Add(overlay.visual, heroTitle);
+        Add(overlay.visual, heroText);
         card.root.IsVisible(false);
         // The hero is part of the overlay, so the overlay itself must not fade it in from nothing.
-        overlay.StopAnimation(L"Opacity");
-        overlay.Opacity(1);
+        overlay.visual.StopAnimation(L"Opacity");
+        overlay.visual.Opacity(1);
         tint.Opacity(0);
         gfx.Move(tint, L"Opacity", 1.f, 260);
 
@@ -503,79 +710,174 @@ struct Window::Impl {
         gfx.Move(heroTitle, L"Scale", float3{1.25f, 1.25f, 1}, 320);
         gfx.Move(heroText, L"Offset", float3{middle - kCardW / 2, kHero.y + 102, 0}, 320);
 
-        IconButton(overlay, overlayItems, {24, 22, 36, 36}, L"\uE72B", [this] { Back(); });
-        Add(overlay, Label({72, 22, 400, 36}, L"Ajustar voz", Font::Title, theme.text));
+        BackButton(L"Ajustar voz");
         for (int p = 0; p < spec.paramCount; ++p) {
             const auto& param = spec.params[p];
             auto& value = params().value[i][p];
-            SliderRow(236 + p * 64.f, 48, param.name, param.unit, param.min, param.max, param.step,
+            SliderRow(overlay, 236 + p * 64.f, 48, param.name, param.unit, param.min, param.max, param.step,
                       [&value] { return value.load(); }, [&value](float v) { value = v; });
         }
     }
 
+    Hotkey& HotkeyOf(int which) { return which == 1 ? settings().monitorHotkey : settings().modulatorHotkey; }
+
+    void HotkeyRow(float y, const wchar_t* name, int which) {
+        Add(overlay.visual, Label({48, y, 240, 36}, name, Font::Body, theme.text));
+        const Rect box{300, y + 2, 372, 32};
+        Panel(overlay.visual, box, 9);
+        Caption& caption = captureText[which - 1];
+        caption = MakeCaption(overlay.visual, box);
+        SetCaption(caption, HotkeyName(HotkeyOf(which)), theme.text, Font::Body, Align::Center);
+        overlay.items.push_back({box, [this, which](float) {
+            CancelCapture();
+            capturing = which;
+            host.captureHotkey(true);
+            SetCaption(captureText[which - 1], L"Pulsa la combinación (Esc cancela)", theme.accentText, Font::Body,
+                       Align::Center);
+        }, {}, {}, {}, {}});
+    }
+
+    void CancelCapture() {
+        if (!capturing) return;
+        SetCaption(captureText[capturing - 1], HotkeyName(HotkeyOf(capturing)), theme.text, Font::Body, Align::Center);
+        capturing = 0;
+        host.captureHotkey(false);
+    }
+
+    void Capture(WPARAM key) {
+        if (key == VK_CONTROL || key == VK_SHIFT || key == VK_MENU || key == VK_LWIN || key == VK_RWIN) return;
+        if (key == VK_ESCAPE) return CancelCapture();
+        UINT modifiers = 0;
+        if (GetKeyState(VK_CONTROL) < 0) modifiers |= MOD_CONTROL;
+        if (GetKeyState(VK_MENU) < 0) modifiers |= MOD_ALT;
+        if (GetKeyState(VK_SHIFT) < 0) modifiers |= MOD_SHIFT;
+        if (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) modifiers |= MOD_WIN;
+        // A plain letter would be swallowed everywhere else.
+        if (!(modifiers & (MOD_CONTROL | MOD_ALT | MOD_WIN)) && !(key >= VK_F1 && key <= VK_F24)) return;
+        HotkeyOf(capturing) = {modifiers, static_cast<UINT>(key)};
+        CancelCapture();
+        host.changed();
+        RebuildMonitor();
+    }
+
     void OpenSettings() {
         CreateOverlay(Page::Settings);
-        IconButton(overlay, overlayItems, {24, 18, 36, 36}, L"\uE72B", [this] { Back(); });
-        Add(overlay, Label({72, 18, 400, 36}, L"Ajustes", Font::Title, theme.text));
-        Settings& s = host.settings;
-        for (const Rect panel : {Rect{24, 58, 672, 202}, Rect{24, 266, 672, 164}}) {
-            auto group = gfx.Rounded(panel.Size(), {0.5f, 0.5f, panel.w - 1, panel.h - 1}, 16, theme.card,
-                                     theme.stroke);
-            group.visual.Offset({panel.x, panel.y, 0});
-            Add(overlay, group.visual);
-        }
+        BackButton(L"Ajustes");
+        Settings& s = settings();
+        Panel(overlay.visual, {24, 58, 672, 198});
+        Panel(overlay.visual, {24, 262, 672, 156});
 
-        const auto devices = [this](EDataFlow flow, std::wstring& chosen, float y, const wchar_t* name) {
-            std::vector<std::wstring> names{L"Predeterminado de Windows"}, ids{L""};
-            for (auto& d : audio::ListDevices(flow))
-                if (!audio::IsCableName(d.name)) names.push_back(d.name), ids.push_back(d.id);
-            const auto found = std::find(ids.begin(), ids.end(), chosen);
-            const int current = found == ids.end() ? 0 : static_cast<int>(found - ids.begin());
-            SelectorRow(y, name, names, current, [this, ids, &chosen](int i) {
-                chosen = ids[i];
-                host.restartAudio();
-            });
-        };
-        devices(eCapture, s.micId, 62, L"Micrófono");
-        devices(eRender, s.monitorId, 102, L"Salida de escucha");
-        ToggleRow(142, L"Escucharme (usa auriculares)", [this] { return host.listen; }, [this](bool on) {
-            host.listen = on;
-            host.restartAudio();
-        });
-        ToggleRow(182, L"Puerta de ruido", [this] { return params().gate.load(); },
+        SelectorRow(overlay, 62, L"Latencia", {L"Automática (recomendada)", L"Mínima", L"Equilibrada",
+                                               L"Máxima estabilidad"},
+                    static_cast<int>(s.latency), [this](int i) {
+                        settings().latency = static_cast<audio::Latency>(i);
+                        host.applyAudio();
+                    });
+        HotkeyRow(100, L"Atajo de monitorización", 1);
+        HotkeyRow(138, L"Atajo del modulador", 2);
+        ToggleRow(overlay, 176, L"Puerta de ruido del modulador", [this] { return params().gate.load(); },
                   [this](bool on) { params().gate = on; });
-        SliderRow(222, 36, L"Umbral de la puerta", L"dB", -70, -20, 1, [this] { return params().gateDb.load(); },
-                  [this](float v) { params().gateDb = v; });
+        SliderRow(overlay, 214, 36, L"Umbral de la puerta", L"dB", -70, -20, 1,
+                  [this] { return params().gateDb.load(); }, [this](float v) { params().gateDb = v; });
+
         const auto glass = [this] {
             if (blur) gfx.Move(blur.Brush().Properties(), L"Blur.BlurAmount", BlurRadius(), 120);
             gfx.Recolor(tint.Brush().as<wuc::CompositionColorBrush>(), TintColor(), 120);
         };
-        ToggleRow(270, L"Desenfoque", [&s] { return s.blur; }, [&s, glass](bool on) {
+        ToggleRow(overlay, 264, L"Desenfoque", [&s] { return s.blur; }, [&s, glass](bool on) {
             s.blur = on;
             glass();
         });
-        SliderRow(310, 36, L"Intensidad", L"px", 0, 60, 2, [&s] { return s.blurRadius; }, [&s, glass](float v) {
-            s.blurRadius = v;
-            glass();
-        });
-        SliderRow(350, 36, L"Tinte", L"%", 0, 100, 5, [&s] { return s.tint; }, [&s, glass](float v) {
+        SliderRow(overlay, 302, 36, L"Intensidad", L"px", 0, 60, 2, [&s] { return s.blurRadius; },
+                  [&s, glass](float v) {
+                      s.blurRadius = v;
+                      glass();
+                  });
+        SliderRow(overlay, 340, 36, L"Tinte", L"%", 0, 100, 5, [&s] { return s.tint; }, [&s, glass](float v) {
             s.tint = v;
             glass();
         });
-        SelectorRow(390, L"Fondo de la ventana", {L"Aura", L"Mica", L"Acrílico"}, static_cast<int>(s.backdrop),
-                    [this](int i) {
-                        host.settings.backdrop = static_cast<Backdrop>(i);
+        SelectorRow(overlay, 378, L"Fondo de la ventana", {L"Aura", L"Mica", L"Acrílico"},
+                    static_cast<int>(s.backdrop), [this](int i) {
+                        settings().backdrop = static_cast<Backdrop>(i);
                         ApplyBackdrop();
                     });
 
+        Button(overlay, {24, 426, 200, 32}, L"Información de audio", [this] { OpenInfo(); });
         if (!host.hotkeyWarning.empty())
-            Add(overlay, Label({48, 436, 624, 20}, host.hotkeyWarning, Font::Caption, theme.warning, Align::Center));
-        const Rect credit{48, 460, 624, 24};
-        Add(overlay, Label(credit, L"Audio virtual: VB-CABLE de VB-Audio (www.vb-cable.com), donationware: dona aquí",
-                           Font::Caption, theme.muted, Align::Center));
-        overlayItems.push_back({credit, [this](float) {
+            Add(overlay.visual, Label({236, 432, 460, 20}, host.hotkeyWarning, Font::Caption, theme.warning));
+        const Rect credit{48, 466, 624, 24};
+        Add(overlay.visual, Label(credit, L"Audio virtual: VB-CABLE de VB-Audio (www.vb-cable.com), donationware: dona aquí",
+                                  Font::Caption, theme.muted, Align::Center));
+        overlay.items.push_back({credit, [this](float) {
             ShellExecuteW(hwnd, L"open", L"https://vb-cable.com", nullptr, nullptr, SW_SHOWNORMAL);
         }, {}, {}, {}, {}});
+    }
+
+    void OpenInfo() {
+        CreateOverlay(Page::Info);
+        BackButton(L"Información de audio");
+        Panel(overlay.visual, {24, 68, 672, 300});
+        for (int i = 0; i < 8; ++i) info[i] = MakeCaption(overlay.visual, {48, 82 + i * 34.f, 624, 26});
+        Add(overlay.visual, Label({48, 384, 624, 22},
+                                  L"La estimación suma búferes de software; no está medida y no incluye conversores,",
+                                  Font::Caption, theme.muted));
+        Add(overlay.visual, Label({48, 406, 624, 22}, L"USB, Bluetooth ni el procesado del propio dispositivo.",
+                                  Font::Caption, theme.muted));
+        UpdateInfo();
+        SetTimer(hwnd, kInfoTimer, 500, nullptr);
+    }
+
+    void UpdateInfo() {
+        const auto& s = host.engine.stats();
+        const uint32_t rate = s.captureRate;
+        wchar_t line[8][200] = {};
+        if (!host.engine.running() || !rate) {
+            swprintf_s(line[0], L"Audio detenido: activa la monitorización o el modulador.");
+        } else {
+            const auto ms = [](uint32_t frames, uint32_t hz) { return hz ? frames * 1000.0 / hz : 0.0; };
+            swprintf_s(line[0], L"Micrófono: %u Hz, %u canales · periodo %.1f ms (%u muestras), búfer %u", rate,
+                       s.captureChannels.load(), ms(s.capturePeriod, rate), s.capturePeriod.load(),
+                       s.captureBuffer.load());
+            swprintf_s(line[1], L"Modo: %s%s · cortes de captura: %u",
+                       s.lowLatency ? L"IAudioClient3 compartido" : L"compartido estándar", s.raw ? L", sin procesado" : L"",
+                       s.glitches.load());
+            const auto output = [&](wchar_t* a, wchar_t* b, const wchar_t* name, audio::OutputState state,
+                                    audio::OutputStats const& o) {
+                if (state != audio::OutputState::Running) {
+                    swprintf_s(a, 200, L"%s: inactiva", name);
+                    return;
+                }
+                swprintf_s(a, 200, L"%s: %u Hz, %u canales · periodo %.1f ms, búfer %.1f ms, en cola %.1f ms", name,
+                           o.rate.load(), o.channels.load(), ms(o.period, o.rate), ms(o.buffer, o.rate),
+                           ms(o.queued, o.rate));
+                swprintf_s(b, 200, L"    vaciados %u · descartes %u", o.underruns.load(), o.overruns.load());
+            };
+            output(line[2], line[3], L"Auriculares", host.engine.monitorState(), s.monitor);
+            output(line[4], line[5], L"VB-CABLE", host.engine.cableState(), s.cable);
+            if (host.engine.monitorState() == audio::OutputState::Running)
+                swprintf_s(line[6], L"Latencia estimada del monitor: unos %.0f ms",
+                           ms(s.capturePeriod, rate) + ms(s.monitor.queued, s.monitor.rate) +
+                               ms(s.monitor.period, s.monitor.rate));
+        }
+        for (int i = 0; i < 8; ++i) SetCaption(info[i], line[i], theme.text);
+    }
+
+    void OpenConfirm(std::wstring const& device) {
+        CreateOverlay(Page::Confirm);
+        Panel(overlay.visual, {96, 132, 528, 232}, 22);
+        Add(overlay.visual, Label({120, 154, 480, 34}, L"¿Seguro que son auriculares?", Font::Title, theme.text,
+                                  Align::Center));
+        Add(overlay.visual, Label({120, 200, 480, 22}, device, Font::Body, theme.accentText, Align::Center));
+        Add(overlay.visual, Label({120, 232, 480, 20}, L"Si son altavoces, el micrófono volverá a captar tu voz",
+                                  Font::Caption, theme.muted, Align::Center));
+        Add(overlay.visual, Label({120, 252, 480, 20}, L"y se producirá un pitido (acople).", Font::Caption,
+                                  theme.muted, Align::Center));
+        Button(overlay, {144, 300, 200, 38}, L"Cancelar", [this] { Back(); }, true);
+        Button(overlay, {376, 300, 200, 38}, L"Activar igualmente", [this] {
+            Back();
+            host.confirmSpeakers();
+        });
     }
 
     // Runs `done` when the animations started by `animate` finish, if the window still exists.
@@ -591,74 +893,106 @@ struct Window::Impl {
     void Back() {
         if (page == Page::Home) return;
         const bool shared = page == Page::Detail;
+        CancelCapture();
+        KillTimer(hwnd, kInfoTimer);
         page = Page::Home;
         hovered = pressed = focused = -1;
         ShowFocus();
-        const auto closing = overlay;
+        const auto closing = overlay.visual;
         After([&] {
             if (blur) gfx.Move(blur.Brush().Properties(), L"Blur.BlurAmount", 0.f, 260);
             if (!shared) return gfx.Move(closing, L"Opacity", 0.f, 220);
             const Rect to = cards[detail].rect;
             gfx.Move(hero.geometry, L"Offset", to.Pos(), 300);
             gfx.Move(hero.geometry, L"Size", to.Size(), 300);
-            gfx.Move(heroIcon, L"Offset", float3{to.x + kCardW / 2 - 26, to.y + 18, 0}, 300);
+            gfx.Move(heroIcon, L"Offset", float3{to.x + kCardW / 2 - 26, to.y + 14, 0}, 300);
             gfx.Move(heroIcon, L"Scale", float3{1, 1, 1}, 300);
-            gfx.Move(heroTitle, L"Offset", float3{to.x, to.y + 82, 0}, 300);
+            gfx.Move(heroTitle, L"Offset", float3{to.x, to.y + 76, 0}, 300);
             gfx.Move(heroTitle, L"Scale", float3{1, 1, 1}, 300);
-            gfx.Move(heroText, L"Offset", float3{to.x, to.y + 108, 0}, 300);
+            gfx.Move(heroText, L"Offset", float3{to.x, to.y + 102, 0}, 300);
             // Everything except the travelling elements fades out.
-            for (auto const& child : overlay.Children())
+            for (auto const& child : overlay.visual.Children())
                 if (child != hero.visual && child != heroIcon && child != heroTitle && child != heroText &&
                     child != blur)
                     gfx.Move(child, L"Opacity", 0.f, 180);
         }, [this, closing] {
-            if (overlay == closing && page == Page::Home) RemoveOverlay();
+            if (overlay.visual == closing && page == Page::Home) RemoveOverlay();
         });
     }
 
     // ---- state ------------------------------------------------------------
 
     void Refresh() {
-        const int effect = params().effect;
-        const bool enabled = params().enabled;
-        if (effect != shownEffect || enabled != shownEnabled) {
-            for (int i = 0; i < dsp::kEffectCount; ++i)
-                gfx.Move(cards[i].selected, L"Opacity", i == effect ? (enabled ? 1.f : 0.4f) : 0.f, 200);
-            SetToggle(power, enabled);
-            shownEffect = effect;
-            shownEnabled = enabled;
+        if (page == Page::Home && DeviceSignature() != devices) RebuildMonitor();
+
+        const Settings& s = settings();
+        const auto status = host.engine.status();
+        const auto monitorState = host.engine.monitorState();
+        const auto cableState = host.engine.cableState();
+        const int state = params().effect | s.monitorOn << 4 | s.modulatorOn << 5 | static_cast<int>(status) << 6 |
+                          static_cast<int>(monitorState) << 10 | static_cast<int>(cableState) << 13;
+        if (state == shownState) return;
+        // The "what do you hear" row depends on the modulator.
+        if (shownState >= 0 && s.modulatorOn != ((shownState >> 5 & 1) != 0) && page == Page::Home) {
+            RebuildMonitor();
         }
-        const auto now = host.engine.status();
-        if (now != shownStatus) {
-            shownStatus = now;
-            const wchar_t* text = L"";
-            Color color = theme.warning;
-            switch (now) {
-                case audio::Status::Running:
-                    text = L"En marcha · elige «CABLE Output» como micrófono en Discord";
-                    color = theme.muted;
-                    break;
-                case audio::Status::Starting: text = L"Iniciando audio…", color = theme.muted; break;
-                case audio::Status::NoCable: text = L"Falta VB-CABLE: Discord no recibirá tu voz"; break;
-                case audio::Status::NoMic: text = L"No se ha encontrado ningún micrófono"; break;
-                case audio::Status::MicDenied: text = L"Windows bloquea el micrófono (Privacidad > Micrófono)"; break;
-                case audio::Status::Failed: text = L"Error de audio. Reintentando…"; break;
-                default: break;
-            }
-            gfx.Repaint(status, [&](ID2D1DeviceContext* dc) {
-                const bool fine = now == audio::Status::Running || now == audio::Status::Starting;
-                const Color dot = now == audio::Status::Running ? Color{255, 74, 222, 160} : color;
-                winrt::com_ptr<ID2D1SolidColorBrush> brush;
-                dc->CreateSolidColorBrush(D2D1::ColorF(dot.R / 255.f, dot.G / 255.f, dot.B / 255.f), brush.put());
-                dc->FillEllipse({{4, 10}, fine ? 3.f : 3.5f, fine ? 3.f : 3.5f}, brush.get());
-                gfx.Text(dc, text, {14, 0, 416, 20}, Font::Caption, color);
-            });
+        shownState = state;
+
+        SetToggle(monitorToggle, s.monitorOn);
+        SetToggle(modulatorToggle, s.modulatorOn);
+        gfx.Move(monitorGlow, L"Opacity", s.monitorOn ? 1.f : 0.f, 260);
+        for (int i = 0; i < dsp::kEffectCount; ++i)
+            gfx.Move(cards[i].selected, L"Opacity", i == params().effect ? (s.modulatorOn ? 1.f : 0.4f) : 0.f, 200);
+
+        const wchar_t* problem = status == audio::Status::NoMic       ? L"No se ha encontrado ningún micrófono"
+                                 : status == audio::Status::MicDenied ? L"Windows bloquea el micrófono (Privacidad > Micrófono)"
+                                 : status == audio::Status::Failed    ? L"Error de audio. Reintentando…"
+                                                                      : nullptr;
+        if (!s.monitorOn)
+            SetCaption(monitorText, L"Desactivada. Actívala para oírte en los auriculares.", theme.muted);
+        else if (problem)
+            SetCaption(monitorText, problem, theme.warning);
+        else if (monitorState == audio::OutputState::Failed)
+            SetCaption(monitorText, L"No se puede usar la salida elegida. Reintentando…", theme.warning);
+        else if (monitorState == audio::OutputState::Running)
+            SetCaption(monitorText, L"Activa: estás escuchando tu voz.", theme.text);
+        else
+            SetCaption(monitorText, L"Iniciando…", theme.muted);
+
+        const bool missing = s.modulatorOn && cableState == audio::OutputState::Missing;
+        installButton.IsVisible(missing);
+        if (!s.modulatorOn)
+            SetCaption(modulatorText, L"Desactivado. Envía tu voz con efectos a Discord y juegos.", theme.muted);
+        else if (problem)
+            SetCaption(modulatorText, problem, theme.warning);
+        else if (missing)
+            SetCaption(modulatorText, L"Para usarlo en Discord falta VB-CABLE.", theme.warning);
+        else if (cableState == audio::OutputState::Running)
+            SetCaption(modulatorText, L"En marcha: elige «CABLE Output» como micrófono en Discord.", theme.text);
+        else
+            SetCaption(modulatorText, L"Iniciando…", theme.muted);
+
+        UpdateMeterTimer();
+    }
+
+    // The meter is the only thing that polls, and only while there is audio to show.
+    void UpdateMeterTimer() {
+        const bool wanted = host.engine.running() && !IsIconic(hwnd);
+        if (wanted == metering) return;
+        metering = wanted;
+        if (wanted) {
+            SetTimer(hwnd, kMeterTimer, 33, nullptr);
+        } else {
+            KillTimer(hwnd, kMeterTimer);
+            level = 0;
+            shownLevel = 0;
+            meter.Scale({0, 1, 1});
         }
     }
 
     void ApplyBackdrop() {
-        const bool glass = transparency && host.settings.backdrop != Backdrop::Aura;
-        const DWORD type = !glass ? 1 : host.settings.backdrop == Backdrop::Mica ? 2 : 3;
+        const bool glass = transparency && settings().backdrop != Backdrop::Aura;
+        const DWORD type = !glass ? 1 : settings().backdrop == Backdrop::Mica ? 2 : 3;
         const BOOL dark = theme.dark;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
         DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof type);
@@ -668,7 +1002,6 @@ struct Window::Impl {
     }
 
     void Meter() {
-        if (IsIconic(hwnd)) return;
         level = std::max(host.engine.TakeLevel(), level * 0.82f);
         const float shown = std::clamp((20 * std::log10(level + 1e-6f) + 60) / 60, 0.f, 1.f);
         if (std::fabs(shown - shownLevel) < 0.004f) return;
@@ -691,7 +1024,7 @@ struct Window::Impl {
             return;
         }
         Rect r = items()[focused].hit;
-        if (page == Page::Home && r.w == kCardW) {
+        if (page == Page::Home && tab == kModulatorTab && r.w == kCardW) {
             // Follow the magnified card: Magnify() has already chosen its scale.
             for (const Card& card : cards)
                 if (card.rect.x == r.x && card.rect.y == r.y) {
@@ -750,13 +1083,14 @@ struct Window::Impl {
 
     LRESULT Message(UINT message, WPARAM wParam, LPARAM lParam) {
         const float x = GET_X_LPARAM(lParam) / gfx.scale(), y = GET_Y_LPARAM(lParam) / gfx.scale();
+        const auto valid = [this](int i) { return i >= 0 && i < static_cast<int>(items().size()); };
         switch (message) {
             case WM_MOUSEMOVE: {
                 if (!tracking) {
                     TRACKMOUSEEVENT track{sizeof track, TME_LEAVE, hwnd, 0};
                     tracking = TrackMouseEvent(&track) != FALSE;
                 }
-                if (pressed >= 0 && pressed < static_cast<int>(items().size()) && items()[pressed].drag) {
+                if (valid(pressed) && items()[pressed].drag) {
                     items()[pressed].drag(x - items()[pressed].hit.x);
                     return 0;
                 }
@@ -771,17 +1105,19 @@ struct Window::Impl {
             case WM_LBUTTONDOWN:
                 keyboard = false;
                 ShowFocus();
+                CancelCapture();
                 pressed = HitTest(x, y);
                 SetCapture(hwnd);
-                if (pressed >= 0 && items()[pressed].drag) items()[pressed].drag(x - items()[pressed].hit.x);
+                if (valid(pressed) && items()[pressed].drag) items()[pressed].drag(x - items()[pressed].hit.x);
                 return 0;
             case WM_LBUTTONUP: {
                 const int down = pressed;
                 pressed = -1;
                 ReleaseCapture();
-                if (down < 0 || down >= static_cast<int>(items().size())) return 0;
+                if (!valid(down)) return 0;
                 if (items()[down].release) {
-                    items()[down].release();
+                    auto action = items()[down].release;
+                    action();
                 } else if (HitTest(x, y) == down && items()[down].activate) {
                     auto action = items()[down].activate;
                     action(x - items()[down].hit.x);
@@ -800,10 +1136,24 @@ struct Window::Impl {
                     return TRUE;
                 }
                 break;
-            case WM_KEYDOWN: Key(wParam); return 0;
+            case WM_KEYDOWN:
+                if (capturing) Capture(wParam);
+                else Key(wParam);
+                return 0;
+            case WM_SYSKEYDOWN:
+                if (capturing) {
+                    Capture(wParam);
+                    return 0;
+                }
+                break;
             case WM_TIMER:
                 if (wParam == kMeterTimer) Meter();
+                if (wParam == kInfoTimer && page == Page::Info) UpdateInfo();
                 return 0;
+            case WM_SIZE:
+                if (wParam == SIZE_MINIMIZED) host.minimized();
+                return 0;
+            case WM_KILLFOCUS: CancelCapture(); return 0;
             case WM_DPICHANGED: {
                 const auto& r = *reinterpret_cast<const RECT*>(lParam);
                 SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
@@ -814,7 +1164,7 @@ struct Window::Impl {
             case WM_SETTINGCHANGE:
                 if (lParam && wcscmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") == 0) Build();
                 return 0;
-            case WM_CLOSE: host.closed(); return 0;
+            case WM_CLOSE: host.exit(); return 0;
         }
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
@@ -864,10 +1214,10 @@ Window::Window(Host& host) : impl_(std::make_unique<Impl>(host)) {
 
     impl_->gfx.Attach(impl_->hwnd, dpi / 96.f);
     impl_->Build();
-    SetTimer(impl_->hwnd, kMeterTimer, 33, nullptr);
 }
 
 Window::~Window() {
+    impl_->CancelCapture();
     impl_->alive.reset();
     impl_->root = nullptr;
     DestroyWindow(impl_->hwnd);
@@ -879,5 +1229,7 @@ void Window::Show() {
 }
 
 void Window::Refresh() { impl_->Refresh(); }
+
+void Window::AskSpeakers(std::wstring const& device) { impl_->OpenConfirm(device); }
 
 }  // namespace sonaris::ui

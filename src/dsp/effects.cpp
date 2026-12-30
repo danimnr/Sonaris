@@ -160,9 +160,7 @@ float Chain::Run(int effect, float x, const float* p) {
 }
 
 void Chain::Process(float* data, size_t frames, const Params& params) {
-    const int wanted = params.enabled.load(std::memory_order_relaxed)
-                           ? std::clamp(params.effect.load(std::memory_order_relaxed), 0, kEffectCount - 1)
-                           : 0;
+    const int wanted = std::clamp(params.effect.load(std::memory_order_relaxed), 0, kEffectCount - 1);
     if (wanted != current_ && fade_ >= 1) {
         previous_ = current_;
         current_ = wanted;
