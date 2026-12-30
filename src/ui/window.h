@@ -26,6 +26,7 @@ struct Host {
     std::function<void(bool)> captureHotkey;  // suspends global hotkeys while one is being typed
     std::wstring hotkeyWarning;
     bool hardwareSidetone = false;  // the headset itself is returning the voice
+    bool wrongMic = false;          // it could, if its own microphone were selected
 };
 
 // The visible window. Destroyed when sent to the tray, which releases the compositor,

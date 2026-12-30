@@ -92,6 +92,11 @@ public:
         const bool wasHardware = host.hardwareSidetone;
         host.hardwareSidetone = UseHeadsetSidetone() && audio::Sidetone::Set(SidetoneLevel());
         if (wasHardware && !host.hardwareSidetone) audio::Sidetone::Set(0);
+        // Say why there is delay: a supported headset is connected but another mic is selected.
+        const auto headset = audio::ResolveDevice(eRender, settings.outputId).name;
+        host.wrongMic = settings.monitorOn && !host.hardwareSidetone && !settings.live.monitorModified &&
+                        audio::Sidetone::Supports(headset, headset) &&
+                        !audio::Sidetone::Supports(headset, audio::ResolveDevice(eCapture, settings.micId).name);
 
         auto config = settings.AudioConfig();
         config.monitor = config.monitor && !host.hardwareSidetone;

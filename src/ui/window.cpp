@@ -944,7 +944,7 @@ struct Window::Impl {
         const auto cableState = host.engine.cableState();
         const int state = params().effect | s.monitorOn << 4 | s.modulatorOn << 5 | static_cast<int>(status) << 6 |
                           static_cast<int>(monitorState) << 10 | static_cast<int>(cableState) << 13 |
-                          host.hardwareSidetone << 16;
+                          host.hardwareSidetone << 16 | host.wrongMic << 17;
         if (state == shownState) return;
         // The "what do you hear" row depends on the modulator.
         if (shownState >= 0 && s.modulatorOn != ((shownState >> 5 & 1) != 0) && page == Page::Home) {
@@ -970,6 +970,8 @@ struct Window::Impl {
             SetCaption(monitorText, L"Activa: sidetone de tus cascos, sin retardo.", theme.text);
         else if (monitorState == audio::OutputState::Failed)
             SetCaption(monitorText, L"No se puede usar la salida elegida. Reintentando…", theme.warning);
+        else if (monitorState == audio::OutputState::Running && host.wrongMic)
+            SetCaption(monitorText, L"Con retardo. Para oírte sin él, elige el micrófono de tus cascos.", theme.warning);
         else if (monitorState == audio::OutputState::Running)
             SetCaption(monitorText, L"Activa: estás escuchando tu voz.", theme.text);
         else
