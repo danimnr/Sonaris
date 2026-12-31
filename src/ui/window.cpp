@@ -14,9 +14,8 @@
 namespace sonaris::ui {
 namespace {
 
-constexpr float kWidth = 720, kHeight = 500, kTitleBar = 32, kCaptionW = 46;
-constexpr float kCardW = 212, kCardH = 136, kGap = 16, kGridX = 26, kGridY = 152;
-constexpr Rect kHero{24, 72, 672, 132};
+constexpr float kWidth = 720, kHeight = 500, kTitleBar = 32, kCaptionW = 46;  // smallest page
+constexpr float kGap = 16, kGridX = 26, kGridY = 152;
 constexpr UINT kMeterTimer = 1, kInfoTimer = 2;
 constexpr wchar_t kClass[] = L"SonarisWindow";
 constexpr const wchar_t* kIcons[dsp::kEffectCount] = {L"\uE720", L"\uE74B", L"\uE74A", L"\uE99A", L"\uEC05", L"\uE8EE"};
@@ -107,8 +106,11 @@ struct Window::Impl {
     int captionPressed = 0;
     float contentScale = 1, offsetX = 0, offsetY = 0;
     uint64_t builtSize = 0;
-    bool sizing = false, fullscreen = false;
-    WINDOWPLACEMENT placement{};
+    bool sizing = false;
+    // The page grows with the window, at native size: nothing is ever zoomed.
+    float dx = 0, dy = 0;               // extra width and height over 720x500
+    float cardW = 212, cardH = 136;
+    Rect heroRect() const { return {24, 72, 672 + dx, 132}; }
     inline static bool wasMaximized = false;  // survives the trip to the tray
     Layer header, tabs[2], overlay;
     int tab = kMonitorTab;
@@ -155,7 +157,7 @@ struct Window::Impl {
 
     wuc::ContainerVisual Container() {
         auto visual = gfx.compositor().CreateContainerVisual();
-        visual.Size({kWidth, kHeight});
+        visual.Size({kWidth + dx, kHeight + dy});
         return visual;
     }
 
@@ -247,29 +249,30 @@ struct Window::Impl {
     void ToggleRow(Layer& layer, float y, const wchar_t* text, std::function<bool()> get,
                    std::function<void(bool)> set) {
         Add(layer.visual, Label({48, y, 400, 36}, text, Font::Body, theme.text));
-        const Toggle t = MakeToggle(layer.visual, 628, y + 7, get());
+        const Toggle t = MakeToggle(layer.visual, 628 + dx, y + 7, get());
         const auto flip = [this, t, get, set] {
             const bool on = !get();
             set(on);
             SetToggle(t, on);
             host.changed();
         };
-        layer.items.push_back({{36, y, 648, 36}, [flip](float) { flip(); }, {}, {}, {}, [flip](int) { flip(); }});
+        layer.items.push_back({{36, y, 648 + dx, 36}, [flip](float) { flip(); }, {}, {}, {}, [flip](int) { flip(); }});
     }
 
     void SliderRow(Layer& layer, float y, float height, std::wstring name, std::wstring unit, float min, float max,
                    float step, std::function<float()> get, std::function<void(float)> set) {
-        constexpr float kTrackX = 300, kTrackW = 252;  // the value text starts further right
+        constexpr float kTrackX = 300;
+        const float kTrackW = 252 + dx;  // the value text starts further right
         const float middle = y + height / 2;
         const auto value = [this, name, unit, step](float v) {
             return [this, name, unit, step, v](ID2D1DeviceContext* dc) {
                 wchar_t number[32];
                 swprintf_s(number, step < 1 ? L"%.1f %s" : L"%.0f %s", v, unit.c_str());
                 gfx.Text(dc, name, {0, 0, 240, 24}, Font::Body, theme.text);
-                gfx.Text(dc, number, {516, 0, 108, 24}, Font::Body, theme.muted, Align::Right);
+                gfx.Text(dc, number, {516 + dx, 0, 108, 24}, Font::Body, theme.muted, Align::Right);
             };
         };
-        auto label = gfx.Surface({624, 24}, value(get()));
+        auto label = gfx.Surface({624 + dx, 24}, value(get()));
         label.Offset({48, middle - 12, 0});
         Add(layer.visual, label);
 
@@ -312,10 +315,10 @@ struct Window::Impl {
         auto names = std::make_shared<std::vector<std::wstring>>(std::move(options));
         const auto paint = [this, index, names](ID2D1DeviceContext* dc) {
             gfx.Text(dc, L"\uE76B", {8, 0, 24, 32}, Font::Icon, theme.muted, Align::Center);
-            gfx.Text(dc, (*names)[*index], {40, 0, 292, 32}, Font::Body, theme.text, Align::Center);
-            gfx.Text(dc, L"\uE76C", {340, 0, 24, 32}, Font::Icon, theme.muted, Align::Center);
+            gfx.Text(dc, (*names)[*index], {40, 0, 292 + dx, 32}, Font::Body, theme.text, Align::Center);
+            gfx.Text(dc, L"\uE76C", {340 + dx, 0, 24, 32}, Font::Icon, theme.muted, Align::Center);
         };
-        const Rect box{300, y + 2, 372, 32};
+        const Rect box{300, y + 2, 372 + dx, 32};
         Panel(layer.visual, box, 9);
         auto text = gfx.Surface(box.Size(), paint);
         text.Offset({box.x, box.y, 0});
@@ -372,6 +375,14 @@ struct Window::Impl {
         RECT client{};
         GetClientRect(hwnd, &client);
         builtSize = static_cast<uint64_t>(client.right) << 32 | static_cast<uint32_t>(client.bottom);
+        const float dpi = gfx.scale();
+        // Whole steps keep every edge on a pixel.
+        dx = std::floor(std::clamp(client.right / dpi - kWidth, 0.f, 480.f) / 6) * 6;
+        dy = std::floor(std::clamp(client.bottom / dpi - kTitleBar - kHeight, 0.f, 200.f) / 20) * 20;
+        cardW = 212 + dx / 3;
+        cardH = 136 + dy / 2;
+        content.Size({kWidth + dx, kHeight + dy});
+        ringLayer.Size({kWidth + dx, kHeight + dy});
         Layout();
         gfx.SetScale(contentScale);
 
@@ -383,7 +394,7 @@ struct Window::Impl {
         }
         // The logo's ribbon, large and faint: something for the glass to blur.
         auto ribbon = gfx.Surface({640, 300}, [&](ID2D1DeviceContext* dc) { gfx.Image(dc, IDR_RIBBON, {0, 0, 640, 300}); });
-        ribbon.Offset({40, 90, 0});
+        ribbon.Offset({40 + dx / 2, 90 + dy / 2, 0});
         ribbon.Opacity(theme.dark ? 0.30f : 0.20f);
         Add(content, ribbon);
 
@@ -397,7 +408,7 @@ struct Window::Impl {
         }
         CollectItems();
 
-        focusRing = gfx.Rounded({kWidth, kHeight}, {0, 0, 0, 0}, 10, {0, 0, 0, 0}, theme.accent, 2);
+        focusRing = gfx.Rounded({kWidth + dx, kHeight + dy}, {0, 0, 0, 0}, 10, {0, 0, 0, 0}, theme.accent, 2);
         focusRing.visual.Opacity(0);
         Add(ringLayer, focusRing.visual);
         Add(root, content);
@@ -422,7 +433,7 @@ struct Window::Impl {
         Add(header.visual, Label({112, 24, 220, 34}, L"Sonaris", Font::Title, theme.text));
 
         // Segmented tabs: the thumb slides between them.
-        constexpr Rect bar{384, 24, 264, 34};
+        const Rect bar{384 + dx, 24, 264, 34};
         Panel(header.visual, bar, 17);
         auto thumb = gfx.Rounded({130, 30}, {0, 0, 130, 30}, 15, theme.accent);
         gfx.Gradient(thumb, theme.accentLight, theme.accentDeep);
@@ -435,7 +446,7 @@ struct Window::Impl {
             Add(header.visual, Label(box, names[i], Font::Body, theme.text, Align::Center));
             header.items.push_back({box, [this, i](float) { ShowTab(i); }, {}, {}, {}, {}});
         }
-        Button(header, {660, 23, 36, 36}, L"\uE713", [this] { OpenSettings(); }, false, Font::Icon);
+        Button(header, {660 + dx, 23, 36, 36}, L"\uE713", [this] { OpenSettings(); }, false, Font::Icon);
     }
 
     std::wstring DeviceSignature() const {
@@ -470,7 +481,9 @@ struct Window::Impl {
         const bool on = settings().monitorOn;
         devices = DeviceSignature();
 
-        constexpr Rect card{24, 80, 672, 92};
+        // Extra height is shared out between the top card, the rows and the meter.
+        const float a = dy * 0.35f, p = dy * 0.1f;
+        const Rect card{24, 80, 672 + dx, 92 + a};
         Panel(layer.visual, card, 18);
         auto glow = gfx.Rounded(card.Size(), {0, 0, card.w, card.h}, 18, theme.accent);
         gfx.Gradient(glow, WithAlpha(theme.accentLight, 0.55f), WithAlpha(theme.accentDeep, 0.25f));
@@ -480,39 +493,41 @@ struct Window::Impl {
         monitorGlow.Children().InsertAtTop(glow.visual);
         monitorGlow.Opacity(on ? 1.f : 0.f);
         Add(layer.visual, monitorGlow);
-        Add(layer.visual, Label({48, 98, 400, 30}, L"Monitorización", Font::BodyStrong, theme.text));
-        monitorText = MakeCaption(layer.visual, {48, 130, 540, 22});
-        monitorToggle = MakeToggle(layer.visual, 628, 115, on);
+        Add(layer.visual, Label({48, 98 + a / 2, 400, 30}, L"Monitorización", Font::BodyStrong, theme.text));
+        monitorText = MakeCaption(layer.visual, {48, 130 + a / 2, 540 + dx, 22});
+        monitorToggle = MakeToggle(layer.visual, 628 + dx, 115 + a / 2, on);
         const auto flip = [this] { host.setMonitor(!settings().monitorOn); };
         layer.items.push_back({card, [flip](float) { flip(); }, {}, {}, {}, [flip](int) { flip(); }});
 
-        Panel(layer.visual, {24, 184, 672, 180});
-        DeviceRow(layer, 192, L"Micrófono", eCapture, settings().micId);
-        DeviceRow(layer, 234, L"Auriculares", eRender, settings().outputId);
-        SliderRow(layer, 276, 36, L"Volumen de tu voz", L"%", 0, 100, 5,
+        Panel(layer.visual, {24, 184 + a, 672 + dx, 180 + 4 * p});
+        const auto row = [&](int i) { return 192 + a + 42 * i + p * (i + 0.5f); };
+        DeviceRow(layer, row(0), L"Micrófono", eCapture, settings().micId);
+        DeviceRow(layer, row(1), L"Auriculares", eRender, settings().outputId);
+        SliderRow(layer, row(2), 36, L"Volumen de tu voz", L"%", 0, 100, 5,
                   [this] { return std::round(settings().live.volume.load() * 100); },
                   [this](float v) {
                       settings().live.volume = v / 100;
                       host.volumeChanged();
                   });
         if (settings().modulatorOn) {
-            SelectorRow(layer, 318, L"Te escuchas con", {L"Voz original", L"Voz modificada"},
+            SelectorRow(layer, row(3), L"Te escuchas con", {L"Voz original", L"Voz modificada"},
                         settings().live.monitorModified ? 1 : 0,
                         [this](int i) {
                             settings().live.monitorModified = i == 1;
                             host.applyAudio();
                         });
         } else {
-            Add(layer.visual, Label({48, 318, 200, 36}, L"Te escuchas con", Font::Body, theme.text));
-            Add(layer.visual, Label({300, 318, 372, 36}, L"Voz original (sin efectos)", Font::Body, theme.muted,
-                                    Align::Center));
+            Add(layer.visual, Label({48, row(3), 200, 36}, L"Te escuchas con", Font::Body, theme.text));
+            Add(layer.visual, Label({300, row(3), 372 + dx, 36}, L"Voz original (sin efectos)", Font::Body,
+                                    theme.muted, Align::Center));
         }
 
-        Add(layer.visual, Label({26, 382, 400, 18}, L"NIVEL DEL MICRÓFONO", Font::Section, theme.muted));
-        Panel(layer.visual, {26, 406, 668, 8}, 4);
+        const float below = a + 4 * p;
+        Add(layer.visual, Label({26, 382 + below, 400, 18}, L"NIVEL DEL MICRÓFONO", Font::Section, theme.muted));
+        Panel(layer.visual, {26, 406 + below, 668 + dx, 8}, 4);
         meter = gfx.compositor().CreateSpriteVisual();
-        meter.Size({668, 8});
-        meter.Offset({26, 406, 0});
+        meter.Size({668 + dx, 8});
+        meter.Offset({26, 406 + below, 0});
         const auto brush = gfx.compositor().CreateLinearGradientBrush();
         brush.ColorStops().Append(gfx.compositor().CreateColorGradientStop(0, theme.accentDeep));
         brush.ColorStops().Append(gfx.compositor().CreateColorGradientStop(1, theme.accentText));
@@ -521,37 +536,39 @@ struct Window::Impl {
         Add(layer.visual, meter);
         shownLevel = -1;
 
-        Add(layer.visual, Label({26, 440, 668, 20},
+        Add(layer.visual, Label({26, 440 + dy, 668 + dx, 20},
                                 HotkeyName(settings().monitorHotkey) + L" activa o desactiva la monitorización",
                                 Font::Caption, theme.muted, Align::Center));
-        Add(layer.visual, Label({26, 462, 668, 20}, L"Cerrar la ventana sale de Sonaris · minimizar lo deja en la bandeja",
-                                Font::Caption, theme.muted, Align::Center));
+        Add(layer.visual, Label({26, 462 + dy, 668 + dx, 20},
+                                L"Cerrar la ventana sale de Sonaris · minimizar lo deja en la bandeja", Font::Caption,
+                                theme.muted, Align::Center));
     }
 
     wuc::SpriteVisual CardFace(int i, bool selected) {
         const auto& spec = dsp::Spec(i);
         const Color fg = selected ? theme.onAccent : theme.text;
         const Color sub = selected ? WithAlpha(theme.onAccent, 0.85f) : theme.muted;
-        return gfx.Surface({kCardW, kCardH}, [&](ID2D1DeviceContext* dc) {
+        const float w = cardW, h = cardH, v = (cardH - 136) / 2;  // content stays centred
+        return gfx.Surface({w, h}, [&](ID2D1DeviceContext* dc) {
             if (selected) {
                 const auto color = [](Color c) { return D2D1::ColorF(c.R / 255.f, c.G / 255.f, c.B / 255.f); };
                 const D2D1_GRADIENT_STOP stops[] = {{0, color(theme.accentLight)}, {1, color(theme.accentDeep)}};
                 winrt::com_ptr<ID2D1GradientStopCollection> collection;
                 winrt::com_ptr<ID2D1LinearGradientBrush> brush;
                 dc->CreateGradientStopCollection(stops, 2, collection.put());
-                dc->CreateLinearGradientBrush({{0, 0}, {kCardW, kCardH}}, collection.get(), brush.put());
-                dc->FillRoundedRectangle({{0, 0, kCardW, kCardH}, 18, 18}, brush.get());
+                dc->CreateLinearGradientBrush({{0, 0}, {w, h}}, collection.get(), brush.put());
+                dc->FillRoundedRectangle({{0, 0, w, h}, 18, 18}, brush.get());
             }
             winrt::com_ptr<ID2D1SolidColorBrush> tile;
             dc->CreateSolidColorBrush(selected ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(0x8B5CF6, 0.18f),
                                       tile.put());
-            dc->FillRoundedRectangle({{kCardW / 2 - 26, 14, kCardW / 2 + 26, 66}, 15, 15}, tile.get());
-            gfx.Text(dc, kIcons[i], {0, 14, kCardW, 52}, Font::IconLarge, selected ? theme.onAccent : theme.accentText,
+            dc->FillRoundedRectangle({{w / 2 - 26, 14 + v, w / 2 + 26, 66 + v}, 15, 15}, tile.get());
+            gfx.Text(dc, kIcons[i], {0, 14 + v, w, 52}, Font::IconLarge, selected ? theme.onAccent : theme.accentText,
                      Align::Center);
-            gfx.Text(dc, spec.name, {0, 76, kCardW, 24}, Font::BodyStrong, fg, Align::Center);
-            gfx.Text(dc, spec.description, {8, 102, kCardW - 16, 18}, Font::Caption, sub, Align::Center);
-            if (spec.paramCount) gfx.Text(dc, L"\uE712", {kCardW - 40, 6, 32, 24}, Font::Icon, sub, Align::Center);
-        }, 1.15f);
+            gfx.Text(dc, spec.name, {0, 76 + v, w, 24}, Font::BodyStrong, fg, Align::Center);
+            gfx.Text(dc, spec.description, {8, 102 + v, w - 16, 18}, Font::Caption, sub, Align::Center);
+            if (spec.paramCount) gfx.Text(dc, L"\uE712", {w - 40, 6, 32, 24}, Font::Icon, sub, Align::Center);
+        });
     }
 
     wuc::SpriteVisual IconTile(Rect box, int i, Color fg, Color fill) {
@@ -569,17 +586,17 @@ struct Window::Impl {
     void BuildModulator() {
         Layer& layer = tabs[kModulatorTab];
         layer = {Container(), {}};
-        constexpr Rect bar{24, 76, 672, 60};
+        const Rect bar{24, 76, 672 + dx, 60};
         Panel(layer.visual, bar);
         Add(layer.visual, Label({48, 82, 300, 26}, L"Modulador de voz", Font::BodyStrong, theme.text));
-        modulatorText = MakeCaption(layer.visual, {48, 108, 410, 20});
-        modulatorToggle = MakeToggle(layer.visual, 628, 95, settings().modulatorOn);
+        modulatorText = MakeCaption(layer.visual, {48, 108, 410 + dx, 20});
+        modulatorToggle = MakeToggle(layer.visual, 628 + dx, 95, settings().modulatorOn);
         const auto flip = [this] { host.setModulator(!settings().modulatorOn); };
-        layer.items.push_back({{590, 82, 100, 48}, [flip](float) { flip(); }, {}, {}, {}, [flip](int) { flip(); }});
+        layer.items.push_back({{590 + dx, 82, 100, 48}, [flip](float) { flip(); }, {}, {}, {}, [flip](int) { flip(); }});
 
         // Offered only when the modulator is on and the cable is missing.
         installButton = Container();
-        constexpr Rect install{464, 90, 144, 32};
+        const Rect install{464 + dx, 90, 144, 32};
         auto bg = gfx.Rounded(install.Size(), {0, 0, install.w, install.h}, 11, theme.accent);
         bg.visual.Offset({install.x, install.y, 0});
         Add(installButton, bg.visual);
@@ -591,7 +608,7 @@ struct Window::Impl {
         }, {}, {}, {}, {}});
 
         for (int i = 0; i < dsp::kEffectCount; ++i) BuildCard(layer, i);
-        Add(layer.visual, Label({26, 456, 668, 20},
+        Add(layer.visual, Label({26, 456 + dy, 668 + dx, 20},
                                 L"Ctrl+Alt+F1…F6 cambia de voz  ·  " + HotkeyName(settings().modulatorHotkey) +
                                     L" activa el modulador",
                                 Font::Caption, theme.muted, Align::Center));
@@ -599,13 +616,13 @@ struct Window::Impl {
 
     void BuildCard(Layer& layer, int i) {
         Card& card = cards[i];
-        card.rect = {kGridX + (i % 3) * (kCardW + kGap), kGridY + (i / 3) * (kCardH + kGap), kCardW, kCardH};
+        card.rect = {kGridX + (i % 3) * (cardW + kGap), kGridY + (i / 3) * (cardH + kGap), cardW, cardH};
         card.scale = 1;
         card.root = gfx.compositor().CreateContainerVisual();
         card.root.Size(card.rect.Size());
         card.root.Offset({card.rect.x, card.rect.y, 0});
-        card.root.CenterPoint({kCardW / 2, kCardH / 2, 0});
-        Panel(card.root, {0, 0, kCardW, kCardH}, 18);
+        card.root.CenterPoint({cardW / 2, cardH / 2, 0});
+        Panel(card.root, {0, 0, cardW, cardH}, 18);
         auto normal = CardFace(i, false);
         card.selected = CardFace(i, true);
         card.selected.Opacity(0);
@@ -623,7 +640,7 @@ struct Window::Impl {
         if (adjustable) item.secondary = [this, i] { OpenDetail(i); };
         layer.items.push_back(item);
         if (adjustable)
-            layer.items.push_back({{card.rect.x + kCardW - 40, card.rect.y + 4, 36, 30},
+            layer.items.push_back({{card.rect.x + cardW - 40, card.rect.y + 4, 36, 30},
                                    [this, i](float) { OpenDetail(i); }, {}, {}, {}, {}});
     }
 
@@ -646,7 +663,7 @@ struct Window::Impl {
         CollectItems();
         hovered = pressed = focused = -1;
         ShowFocus();
-        gfx.Move(tabThumb, L"Offset", float3{386 + tab * 130.f, 26, 0}, 320);
+        gfx.Move(tabThumb, L"Offset", float3{386 + dx + tab * 130.f, 26, 0}, 320);
         tabs[tab].visual.IsVisible(true);
         gfx.Move(tabs[tab].visual, L"Opacity", 1.f, 260);
         After([&] { gfx.Move(leaving, L"Opacity", 0.f, 200); }, [this, leaving] {
@@ -673,9 +690,9 @@ struct Window::Impl {
             Card& card = cards[i];
             float target = 1;
             if (x >= 0 && tab == kModulatorTab) {
-                const float d = std::hypot(x - card.rect.x - kCardW / 2, y - card.rect.y - kCardH / 2);
-                const float k = std::max(0.f, 1 - d / 220);
-                target = 1 + 0.11f * k * k;
+                const float d = std::hypot(x - card.rect.x - cardW / 2, y - card.rect.y - cardH / 2);
+                const float k = std::max(0.f, 1 - d / (220 + dx / 3));
+                target = 1 + 24 / cardW * k * k;  // the same growth in pixels at any card size
             }
             if (target > best) best = target, nearest = i;
             if (std::fabs(target - card.scale) > 0.003f || (target == 1 && card.scale != 1)) {
@@ -709,7 +726,7 @@ struct Window::Impl {
         overlay = {Container(), {}};
         blur = nullptr;
         if (transparency && !batterySaver) {
-            blur = gfx.Blur({kWidth, kHeight}, 0);
+            blur = gfx.Blur({kWidth, kHeight}, 0);  // sized by CoverWindow()
             Add(overlay.visual, blur);
             gfx.Move(blur.Brush().Properties(), L"Blur.BlurAmount", BlurRadius(), 280);
         }
@@ -742,24 +759,23 @@ struct Window::Impl {
     void OpenDetail(int i) {
         const Card& card = cards[i];
         const float s = card.scale;
-        const Rect from{card.rect.x - kCardW * (s - 1) / 2, card.rect.y - kCardH * (s - 1) / 2, kCardW * s,
-                        kCardH * s};
+        const Rect from{card.rect.x - cardW * (s - 1) / 2, card.rect.y - cardH * (s - 1) / 2, cardW * s, cardH * s};
         Select(i);
         CreateOverlay(Page::Detail);
         detail = i;
         const auto& spec = dsp::Spec(i);
 
         // Shared elements: the card's surface, icon and texts travel to the header.
-        hero = gfx.Rounded({kWidth, kHeight}, from, 18, theme.accent);
+        hero = gfx.Rounded({kWidth + dx, kHeight + dy}, from, 18, theme.accent);
         gfx.Gradient(hero, theme.accentLight, theme.accentDeep);
         Add(overlay.visual, hero.visual);
-        const float cx = card.rect.x + kCardW / 2;
-        heroIcon = IconTile({cx - 26, card.rect.y + 14, 52, 52}, i, theme.onAccent, {40, 255, 255, 255});
+        const float cx = card.rect.x + cardW / 2, v = (cardH - 136) / 2;
+        heroIcon = IconTile({cx - 26, card.rect.y + 14 + v, 52, 52}, i, theme.onAccent, {40, 255, 255, 255});
         heroIcon.CenterPoint({26, 26, 0});
-        heroTitle = Label({card.rect.x, card.rect.y + 76, kCardW, 24}, spec.name, Font::BodyStrong, theme.onAccent,
-                          Align::Center, 1.3f);
-        heroTitle.CenterPoint({kCardW / 2, 12, 0});
-        heroText = Label({card.rect.x, card.rect.y + 102, kCardW, 18}, spec.description, Font::Caption,
+        heroTitle = Label({card.rect.x, card.rect.y + 76 + v, cardW, 24}, spec.name, Font::BodyStrong, theme.onAccent,
+                          Align::Center, 1.25f);
+        heroTitle.CenterPoint({cardW / 2, 12, 0});
+        heroText = Label({card.rect.x, card.rect.y + 102 + v, cardW, 18}, spec.description, Font::Caption,
                          WithAlpha(theme.onAccent, 0.85f), Align::Center);
         Add(overlay.visual, heroIcon);
         Add(overlay.visual, heroTitle);
@@ -771,14 +787,15 @@ struct Window::Impl {
         tint.Opacity(0);
         gfx.Move(tint, L"Opacity", 1.f, 260);
 
-        const float middle = kHero.x + kHero.w / 2;
-        gfx.Move(hero.geometry, L"Offset", kHero.Pos(), 320);
-        gfx.Move(hero.geometry, L"Size", kHero.Size(), 320);
-        gfx.Move(heroIcon, L"Offset", float3{middle - 26, kHero.y + 14, 0}, 320);
+        const Rect to = heroRect();
+        const float middle = to.x + to.w / 2;
+        gfx.Move(hero.geometry, L"Offset", to.Pos(), 320);
+        gfx.Move(hero.geometry, L"Size", to.Size(), 320);
+        gfx.Move(heroIcon, L"Offset", float3{middle - 26, to.y + 14, 0}, 320);
         gfx.Move(heroIcon, L"Scale", float3{1.2f, 1.2f, 1}, 320);
-        gfx.Move(heroTitle, L"Offset", float3{middle - kCardW / 2, kHero.y + 76, 0}, 320);
+        gfx.Move(heroTitle, L"Offset", float3{middle - cardW / 2, to.y + 76, 0}, 320);
         gfx.Move(heroTitle, L"Scale", float3{1.25f, 1.25f, 1}, 320);
-        gfx.Move(heroText, L"Offset", float3{middle - kCardW / 2, kHero.y + 102, 0}, 320);
+        gfx.Move(heroText, L"Offset", float3{middle - cardW / 2, to.y + 102, 0}, 320);
 
         BackButton(L"Ajustar voz");
         for (int p = 0; p < spec.paramCount; ++p) {
@@ -793,7 +810,7 @@ struct Window::Impl {
 
     void HotkeyRow(float y, const wchar_t* name, int which) {
         Add(overlay.visual, Label({48, y, 240, 36}, name, Font::Body, theme.text));
-        const Rect box{300, y + 2, 372, 32};
+        const Rect box{300, y + 2, 372 + dx, 32};
         Panel(overlay.visual, box, 9);
         Caption& caption = captureText[which - 1];
         caption = MakeCaption(overlay.visual, box);
@@ -834,8 +851,8 @@ struct Window::Impl {
         CreateOverlay(Page::Settings);
         BackButton(L"Ajustes");
         Settings& s = settings();
-        Panel(overlay.visual, {24, 58, 672, 198});
-        Panel(overlay.visual, {24, 262, 672, 156});
+        Panel(overlay.visual, {24, 58, 672 + dx, 198});
+        Panel(overlay.visual, {24, 262, 672 + dx, 156});
 
         SelectorRow(overlay, 62, L"Latencia", {L"Automática (recomendada)", L"Mínima", L"Equilibrada",
                                                L"Máxima estabilidad"},
@@ -876,8 +893,8 @@ struct Window::Impl {
 
         Button(overlay, {24, 426, 200, 32}, L"Información de audio", [this] { OpenInfo(); });
         if (!host.hotkeyWarning.empty())
-            Add(overlay.visual, Label({236, 432, 460, 20}, host.hotkeyWarning, Font::Caption, theme.warning));
-        const Rect credit{48, 466, 624, 24};
+            Add(overlay.visual, Label({236, 432, 460 + dx, 20}, host.hotkeyWarning, Font::Caption, theme.warning));
+        const Rect credit{48, 466 + dy, 624 + dx, 24};
         Add(overlay.visual, Label(credit, L"Audio virtual: VB-CABLE de VB-Audio (www.vb-cable.com), donationware: dona aquí",
                                   Font::Caption, theme.muted, Align::Center));
         overlay.items.push_back({credit, [this](float) {
@@ -888,12 +905,12 @@ struct Window::Impl {
     void OpenInfo() {
         CreateOverlay(Page::Info);
         BackButton(L"Información de audio");
-        Panel(overlay.visual, {24, 68, 672, 300});
-        for (int i = 0; i < 8; ++i) info[i] = MakeCaption(overlay.visual, {48, 82 + i * 34.f, 624, 26});
-        Add(overlay.visual, Label({48, 384, 624, 22},
+        Panel(overlay.visual, {24, 68, 672 + dx, 300});
+        for (int i = 0; i < 8; ++i) info[i] = MakeCaption(overlay.visual, {48, 82 + i * 34.f, 624 + dx, 26});
+        Add(overlay.visual, Label({48, 384, 624 + dx, 22},
                                   L"Según las marcas de tiempo de Windows. No está medida: faltan conversores,",
                                   Font::Caption, theme.muted));
-        Add(overlay.visual, Label({48, 406, 624, 22}, L"radio inalámbrica y el procesado del propio dispositivo.",
+        Add(overlay.visual, Label({48, 406, 624 + dx, 22}, L"radio inalámbrica y el procesado del propio dispositivo.",
                                   Font::Caption, theme.muted));
         UpdateInfo();
         SetTimer(hwnd, kInfoTimer, 500, nullptr);
@@ -943,16 +960,17 @@ struct Window::Impl {
 
     void OpenConfirm(std::wstring const& device) {
         CreateOverlay(Page::Confirm);
-        Panel(overlay.visual, {96, 132, 528, 232}, 22);
-        Add(overlay.visual, Label({120, 154, 480, 34}, L"¿Seguro que son auriculares?", Font::Title, theme.text,
-                                  Align::Center));
-        Add(overlay.visual, Label({120, 200, 480, 22}, device, Font::Body, theme.accentText, Align::Center));
-        Add(overlay.visual, Label({120, 232, 480, 20}, L"Si son altavoces, el micrófono volverá a captar tu voz",
+        const float cx = dx / 2, cy = dy / 2;
+        Panel(overlay.visual, {96 + cx, 132 + cy, 528, 232}, 22);
+        Add(overlay.visual, Label({120 + cx, 154 + cy, 480, 34}, L"¿Seguro que son auriculares?", Font::Title,
+                                  theme.text, Align::Center));
+        Add(overlay.visual, Label({120 + cx, 200 + cy, 480, 22}, device, Font::Body, theme.accentText, Align::Center));
+        Add(overlay.visual, Label({120 + cx, 232 + cy, 480, 20}, L"Si son altavoces, el micrófono volverá a captar tu voz",
                                   Font::Caption, theme.muted, Align::Center));
-        Add(overlay.visual, Label({120, 252, 480, 20}, L"y se producirá un pitido (acople).", Font::Caption,
+        Add(overlay.visual, Label({120 + cx, 252 + cy, 480, 20}, L"y se producirá un pitido (acople).", Font::Caption,
                                   theme.muted, Align::Center));
-        Button(overlay, {144, 300, 200, 38}, L"Cancelar", [this] { Back(); }, true);
-        Button(overlay, {376, 300, 200, 38}, L"Activar igualmente", [this] {
+        Button(overlay, {144 + cx, 300 + cy, 200, 38}, L"Cancelar", [this] { Back(); }, true);
+        Button(overlay, {376 + cx, 300 + cy, 200, 38}, L"Activar igualmente", [this] {
             Back();
             host.confirmSpeakers();
         });
@@ -983,11 +1001,12 @@ struct Window::Impl {
             const Rect to = cards[detail].rect;
             gfx.Move(hero.geometry, L"Offset", to.Pos(), 300);
             gfx.Move(hero.geometry, L"Size", to.Size(), 300);
-            gfx.Move(heroIcon, L"Offset", float3{to.x + kCardW / 2 - 26, to.y + 14, 0}, 300);
+            const float v = (cardH - 136) / 2;
+            gfx.Move(heroIcon, L"Offset", float3{to.x + cardW / 2 - 26, to.y + 14 + v, 0}, 300);
             gfx.Move(heroIcon, L"Scale", float3{1, 1, 1}, 300);
-            gfx.Move(heroTitle, L"Offset", float3{to.x, to.y + 76, 0}, 300);
+            gfx.Move(heroTitle, L"Offset", float3{to.x, to.y + 76 + v, 0}, 300);
             gfx.Move(heroTitle, L"Scale", float3{1, 1, 1}, 300);
-            gfx.Move(heroText, L"Offset", float3{to.x, to.y + 102, 0}, 300);
+            gfx.Move(heroText, L"Offset", float3{to.x, to.y + 102 + v, 0}, 300);
             // Everything except the travelling elements fades out.
             for (auto const& child : overlay.visual.Children())
                 if (child != hero.visual && child != heroIcon && child != heroTitle && child != heroText &&
@@ -1107,12 +1126,12 @@ struct Window::Impl {
             return;
         }
         Rect r = items()[focused].hit;
-        if (page == Page::Home && tab == kModulatorTab && r.w == kCardW) {
+        if (page == Page::Home && tab == kModulatorTab && r.w == cardW) {
             // Follow the magnified card: Magnify() has already chosen its scale.
             for (const Card& card : cards)
                 if (card.rect.x == r.x && card.rect.y == r.y) {
-                    const float dx = r.w * (card.scale - 1) / 2, dy = r.h * (card.scale - 1) / 2;
-                    r = {r.x - dx, r.y - dy, r.w + 2 * dx, r.h + 2 * dy};
+                    const float grownX = r.w * (card.scale - 1) / 2, grownY = r.h * (card.scale - 1) / 2;
+                    r = {r.x - grownX, r.y - grownY, r.w + 2 * grownX, r.h + 2 * grownY};
                 }
         }
         focusRing.visual.Opacity(1);
@@ -1127,7 +1146,7 @@ struct Window::Impl {
         focused = focused < 0 ? (direction > 0 ? 0 : count - 1) : (focused + direction + count) % count;
         if (page == Page::Home) {
             const Rect r = items()[focused].hit;
-            if (r.w == kCardW) Magnify(r.x + r.w / 2, r.y + r.h / 2);
+            if (r.w == cardW) Magnify(r.x + r.w / 2, r.y + r.h / 2);
             else Magnify(-1, -1);
         }
         ShowFocus();
@@ -1175,7 +1194,7 @@ struct Window::Impl {
         RECT client{};
         GetClientRect(hwnd, &client);
         const float dpi = GetDpiForWindow(hwnd) / 96.f;
-        if (!IsZoomed(hwnd) && !fullscreen) {
+        if (!IsZoomed(hwnd)) {
             const int edge = static_cast<int>(6 * dpi);
             const bool left = at.x < edge, right = at.x >= client.right - edge;
             const bool top = at.y < edge, bottom = at.y >= client.bottom - edge;
@@ -1194,7 +1213,7 @@ struct Window::Impl {
         gfx.SetScale(dpi);
         titleBar = gfx.compositor().CreateContainerVisual();
         titleBar.Scale({dpi, dpi, 1});
-        const wchar_t* glyphs[] = {L"\uE921", IsZoomed(hwnd) || fullscreen ? L"\uE923" : L"\uE922", L"\uE8BB"};
+        const wchar_t* glyphs[] = {L"\uE921", IsZoomed(hwnd) ? L"\uE923" : L"\uE922", L"\uE8BB"};
         for (int i = 0; i < 3; ++i) {
             captionHover[i] = gfx.compositor().CreateSpriteVisual();
             captionHover[i].Size({kCaptionW, kTitleBar});
@@ -1212,7 +1231,7 @@ struct Window::Impl {
             if (captionHover[i]) gfx.Move(captionHover[i], L"Opacity", i == hot ? 1.f : 0.f, 120);
     }
 
-    // Fits the fixed 720x500 design into whatever the window is now, centred below the title bar.
+    // Centres the page below the title bar, at the monitor's native scale.
     void Layout() {
         RECT client{};
         GetClientRect(hwnd, &client);
@@ -1220,10 +1239,9 @@ struct Window::Impl {
         if (w <= 0 || h <= 0) return;
         const float dpi = GetDpiForWindow(hwnd) / 96.f;
         const float top = kTitleBar * dpi;
-        const float zoom = std::clamp(std::min(w / (kWidth * dpi), (h - top) / (kHeight * dpi)), 1.f, 2.3f);
-        contentScale = dpi * zoom;
-        offsetX = std::floor((w - kWidth * contentScale) / 2);
-        offsetY = std::floor(top + (h - top - kHeight * contentScale) / 2);
+        contentScale = dpi;
+        offsetX = std::floor((w - (kWidth + dx) * dpi) / 2);
+        offsetY = std::floor(top + std::max(0.f, (h - top - (kHeight + dy) * dpi) / 2));
 
         background.Size({w, h});
         glows.Scale({w / kWidth, h / kHeight, 1});
@@ -1264,25 +1282,6 @@ struct Window::Impl {
         Build();
         if (was == Page::Settings) OpenSettings();
         if (was == Page::Info) OpenInfo();
-    }
-
-    void ToggleFullscreen() {
-        fullscreen = !fullscreen;
-        if (fullscreen) {
-            placement.length = sizeof placement;
-            GetWindowPlacement(hwnd, &placement);
-            MONITORINFO monitor{sizeof monitor};
-            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor);
-            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
-            const RECT r = monitor.rcMonitor;
-            SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
-        } else {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_VISIBLE | WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME |
-                                                   WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
-            SetWindowPlacement(hwnd, &placement);
-            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-        }
     }
 
     LRESULT Message(UINT message, WPARAM wParam, LPARAM lParam) {
@@ -1343,8 +1342,6 @@ struct Window::Impl {
                 break;
             case WM_KEYDOWN:
                 if (capturing) Capture(wParam);
-                else if (wParam == VK_F11 || (wParam == VK_ESCAPE && fullscreen && page == Page::Home))
-                    ToggleFullscreen();
                 else Key(wParam);
                 return 0;
             case WM_SYSKEYDOWN:
@@ -1366,7 +1363,7 @@ struct Window::Impl {
                     host.minimized();
                     return 0;
                 }
-                if (!fullscreen) wasMaximized = wParam == SIZE_MAXIMIZED;
+                wasMaximized = wParam == SIZE_MAXIMIZED;
                 // Follow the drag cheaply; redraw crisp surfaces once the size settles.
                 if (sizing) Layout();
                 else Resized();
@@ -1406,8 +1403,7 @@ struct Window::Impl {
                     if (!same) return 0;
                     if (wParam == HTMINBUTTON) ShowWindow(hwnd, SW_MINIMIZE);
                     if (wParam == HTMAXBUTTON) {
-                        if (fullscreen) ToggleFullscreen();
-                        else ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                        ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
                     }
                     if (wParam == HTCLOSE) host.exit();
                     return 0;
@@ -1439,7 +1435,7 @@ struct Window::Impl {
         auto self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (self && message == WM_NCCALCSIZE && wParam) {
             // A maximized window overhangs the monitor by its frame: pull the client back in.
-            if (IsZoomed(hwnd) && !self->fullscreen) {
+            if (IsZoomed(hwnd)) {
                 auto& rect = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0];
                 const UINT dpi = GetDpiForWindow(hwnd);
                 const int frame = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
