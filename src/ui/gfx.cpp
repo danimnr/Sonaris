@@ -141,6 +141,7 @@ IDWriteTextFormat* Gfx::Format(Font font, Align align) {
             {L"Segoe Fluent Icons", 18, DWRITE_FONT_WEIGHT_NORMAL},
             {L"Segoe Fluent Icons", 26, DWRITE_FONT_WEIGHT_NORMAL},
             {L"Segoe UI Variable Small", 11, DWRITE_FONT_WEIGHT_BOLD},
+            {L"Segoe Fluent Icons", 10, DWRITE_FONT_WEIGHT_NORMAL},
         };
         const Face& f = faces[static_cast<int>(font)];
         winrt::check_hresult(dwrite_->CreateTextFormat(f.family, nullptr, f.weight, DWRITE_FONT_STYLE_NORMAL,
@@ -230,15 +231,19 @@ wuc::SpriteVisual Gfx::Glow(Rect area, Color color) {
 }
 
 wuc::SpriteVisual Gfx::Blur(float2 size, float radius) {
+    const auto visual = compositor_.CreateSpriteVisual();
+    visual.Size(size);
+    visual.Brush(BlurBrush(radius));
+    return visual;
+}
+
+wuc::CompositionEffectBrush Gfx::BlurBrush(float radius) {
     const auto factory =
         compositor_.CreateEffectFactory(winrt::make<GaussianBlur>().as<wge::IGraphicsEffect>(), {L"Blur.BlurAmount"});
     const auto brush = factory.CreateBrush();
     brush.SetSourceParameter(L"source", compositor_.CreateBackdropBrush());
     brush.Properties().InsertScalar(L"Blur.BlurAmount", radius);
-    const auto visual = compositor_.CreateSpriteVisual();
-    visual.Size(size);
-    visual.Brush(brush);
-    return visual;
+    return brush;
 }
 
 wuc::CompositionEasingFunction Gfx::Ease() {

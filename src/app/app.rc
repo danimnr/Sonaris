@@ -3,6 +3,7 @@
 
 IDI_SONARIS ICON "../../assets/sonaris.ico"
 IDR_LOGO RCDATA "../../assets/logo-header.png"
+IDR_RIBBON RCDATA "../../assets/logo-back.png"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO

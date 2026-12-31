@@ -14,7 +14,7 @@
 namespace sonaris::ui {
 namespace {
 
-constexpr float kWidth = 720, kHeight = 500;
+constexpr float kWidth = 720, kHeight = 500, kTitleBar = 32, kCaptionW = 46;
 constexpr float kCardW = 212, kCardH = 136, kGap = 16, kGridX = 26, kGridY = 152;
 constexpr Rect kHero{24, 72, 672, 132};
 constexpr UINT kMeterTimer = 1, kInfoTimer = 2;
@@ -100,6 +100,16 @@ struct Window::Impl {
     wuc::ContainerVisual root{nullptr};
     wuc::SpriteVisual background{nullptr}, blur{nullptr}, tint{nullptr};
     Gfx::Shape focusRing;
+    wuc::ContainerVisual content{nullptr}, ringLayer{nullptr}, glows{nullptr}, titleBar{nullptr};
+    wuc::CompositionEffectBrush frost{nullptr};
+    wuc::CompositionColorBrush frostTint{nullptr};
+    wuc::SpriteVisual captionHover[3]{{nullptr}, {nullptr}, {nullptr}}, captionGlyph[3]{{nullptr}, {nullptr}, {nullptr}};
+    int captionPressed = 0;
+    float contentScale = 1, offsetX = 0, offsetY = 0;
+    uint64_t builtSize = 0;
+    bool sizing = false, fullscreen = false;
+    WINDOWPLACEMENT placement{};
+    inline static bool wasMaximized = false;  // survives the trip to the tray
     Layer header, tabs[2], overlay;
     int tab = kMonitorTab;
 
@@ -175,11 +185,36 @@ struct Window::Impl {
         });
     }
 
-    wuc::Visual Panel(wuc::ContainerVisual const& parent, Rect box, float radius = 16) {
-        auto shape = gfx.Rounded(box.Size(), {0.5f, 0.5f, box.w - 1, box.h - 1}, radius, theme.card, theme.stroke);
+    Color FrostColor() {
+        Color color = theme.dark ? Color{255, 30, 27, 44} : Color{255, 255, 255, 255};
+        return WithAlpha(color, 0.10f + 0.75f * settings().tint / 100);
+    }
+
+    void UpdateFrost() {
+        if (!frost) return;
+        gfx.Move(frost.Properties(), L"Blur.BlurAmount", BlurRadius(), 120);
+        gfx.Recolor(frostTint, FrostColor(), 120);
+    }
+
+    void Panel(wuc::ContainerVisual const& parent, Rect box, float radius = 16) {
+        Color fill = theme.card;
+        if (frost) {
+            // What is behind, blurred and clipped to the panel's rounded outline.
+            auto const& c = gfx.compositor();
+            auto glass = c.CreateSpriteVisual();
+            glass.Size(box.Size());
+            glass.Offset({box.x, box.y, 0});
+            glass.Brush(frost);
+            auto outline = c.CreateRoundedRectangleGeometry();
+            outline.Size(box.Size());
+            outline.CornerRadius({radius, radius});
+            glass.Clip(c.CreateGeometricClip(outline));
+            Add(parent, glass);
+        }
+        auto shape = gfx.Rounded(box.Size(), {0.5f, 0.5f, box.w - 1, box.h - 1}, radius, fill, theme.stroke);
+        if (frost) shape.sprite.FillBrush(frostTint);
         shape.visual.Offset({box.x, box.y, 0});
         Add(parent, shape.visual);
-        return shape.visual;
     }
 
     void Button(Layer& layer, Rect box, std::wstring const& text, std::function<void()> action, bool primary = false,
@@ -313,36 +348,63 @@ struct Window::Impl {
 
         auto const& c = gfx.compositor();
         root = c.CreateContainerVisual();
-        root.Scale({gfx.scale(), gfx.scale(), 1});
         background = c.CreateSpriteVisual();
-        background.Size({kWidth, kHeight});
         Add(root, background);
         // Ambient light in the logo's violet. Static: it costs nothing once composed.
         const float strength = theme.dark ? 1.f : 0.55f;
+        glows = Container();
         const auto glow = [&](Rect area, Color color) {
             color.A = static_cast<uint8_t>(color.A * strength);
-            Add(root, gfx.Glow(area, color));
+            Add(glows, gfx.Glow(area, color));
         };
         glow({-220, -260, 620, 520}, {92, 109, 46, 235});
         glow({380, 120, 560, 520}, {64, 155, 110, 250});
         glow({60, 330, 520, 360}, {48, 74, 34, 210});
+        Add(root, glows);
 
+        content = Container();
+        ringLayer = Container();
         overlay = {};
+        blur = tint = nullptr;
         page = Page::Home;
         hovered = pressed = focused = -1;
+        BuildTitleBar();
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        builtSize = static_cast<uint64_t>(client.right) << 32 | static_cast<uint32_t>(client.bottom);
+        Layout();
+        gfx.SetScale(contentScale);
+
+        // Frosted panels: one blur brush and one tint shared by all of them, so settings apply live.
+        frost = nullptr;
+        if (transparency && !batterySaver) {
+            frost = gfx.BlurBrush(BlurRadius());
+            frostTint = c.CreateColorBrush(FrostColor());
+        }
+        // The logo's ribbon, large and faint: something for the glass to blur.
+        auto ribbon = gfx.Surface({640, 300}, [&](ID2D1DeviceContext* dc) { gfx.Image(dc, IDR_RIBBON, {0, 0, 640, 300}); });
+        ribbon.Offset({40, 90, 0});
+        ribbon.Opacity(theme.dark ? 0.30f : 0.20f);
+        Add(content, ribbon);
+
         BuildHeader();
         BuildMonitor();
         BuildModulator();
         for (int i = 0; i < 2; ++i) {
             tabs[i].visual.Opacity(i == tab ? 1.f : 0.f);
             tabs[i].visual.IsVisible(i == tab);
-            Add(root, tabs[i].visual);
+            Add(content, tabs[i].visual);
         }
         CollectItems();
 
         focusRing = gfx.Rounded({kWidth, kHeight}, {0, 0, 0, 0}, 10, {0, 0, 0, 0}, theme.accent, 2);
         focusRing.visual.Opacity(0);
-        Add(root, focusRing.visual);
+        Add(ringLayer, focusRing.visual);
+        Add(root, content);
+        Add(root, ringLayer);
+        Add(root, titleBar);
+        Place(content);
+        Place(ringLayer);
 
         gfx.SetRoot(root);
         ApplyBackdrop();
@@ -353,7 +415,7 @@ struct Window::Impl {
 
     void BuildHeader() {
         header = {Container(), {}};
-        Add(root, header.visual);
+        Add(content, header.visual);
         auto logo = gfx.Surface({80, 45}, [&](ID2D1DeviceContext* dc) { gfx.Image(dc, IDR_LOGO, {0, 0, 80, 45}); });
         logo.Offset({22, 18, 0});
         Add(header.visual, logo);
@@ -543,8 +605,7 @@ struct Window::Impl {
         card.root.Size(card.rect.Size());
         card.root.Offset({card.rect.x, card.rect.y, 0});
         card.root.CenterPoint({kCardW / 2, kCardH / 2, 0});
-        Add(card.root, gfx.Rounded({kCardW, kCardH}, {0.5f, 0.5f, kCardW - 1, kCardH - 1}, 18, theme.card,
-                                   theme.stroke).visual);
+        Panel(card.root, {0, 0, kCardW, kCardH}, 18);
         auto normal = CardFace(i, false);
         card.selected = CardFace(i, true);
         card.selected.Opacity(0);
@@ -599,8 +660,8 @@ struct Window::Impl {
         const auto visual = tabs[kMonitorTab].visual;
         visual.Opacity(tab == kMonitorTab ? 1.f : 0.f);
         visual.IsVisible(tab == kMonitorTab);
-        root.Children().InsertAbove(visual, old);
-        root.Children().Remove(old);
+        content.Children().InsertAbove(visual, old);
+        content.Children().Remove(old);
         CollectItems();
         shownState = -1;
     }
@@ -656,8 +717,10 @@ struct Window::Impl {
         tint.Size({kWidth, kHeight});
         tint.Brush(gfx.compositor().CreateColorBrush(TintColor()));
         Add(overlay.visual, tint);
+        Place(overlay.visual);
+        CoverWindow();
         overlay.visual.Opacity(0);
-        root.Children().InsertBelow(overlay.visual, focusRing.visual);
+        root.Children().InsertBelow(overlay.visual, ringLayer);
         gfx.Move(overlay.visual, L"Opacity", 1.f, 220);
     }
 
@@ -665,6 +728,7 @@ struct Window::Impl {
         CancelCapture();
         KillTimer(hwnd, kInfoTimer);
         if (overlay.visual) root.Children().Remove(overlay.visual);
+        blur = tint = nullptr;
         overlay = {};
         for (auto& card : cards)
             if (card.root) card.root.IsVisible(true);
@@ -789,6 +853,7 @@ struct Window::Impl {
         const auto glass = [this] {
             if (blur) gfx.Move(blur.Brush().Properties(), L"Blur.BlurAmount", BlurRadius(), 120);
             gfx.Recolor(tint.Brush().as<wuc::CompositionColorBrush>(), TintColor(), 120);
+            UpdateFrost();
         };
         ToggleRow(overlay, 264, L"Desenfoque", [&s] { return s.blur; }, [&s, glass](bool on) {
             s.blur = on;
@@ -1099,8 +1164,130 @@ struct Window::Impl {
         }
     }
 
+    // ---- window frame ------------------------------------------------------
+
+    static int CaptionIndex(int code) {
+        return code == HTMINBUTTON ? 0 : code == HTMAXBUTTON ? 1 : code == HTCLOSE ? 2 : -1;
+    }
+
+    LRESULT NcHitTest(POINT at) {
+        ScreenToClient(hwnd, &at);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const float dpi = GetDpiForWindow(hwnd) / 96.f;
+        if (!IsZoomed(hwnd) && !fullscreen) {
+            const int edge = static_cast<int>(6 * dpi);
+            const bool left = at.x < edge, right = at.x >= client.right - edge;
+            const bool top = at.y < edge, bottom = at.y >= client.bottom - edge;
+            if (top) return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+            if (bottom) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+        }
+        if (at.y >= kTitleBar * dpi) return HTCLIENT;
+        const int fromRight = static_cast<int>((client.right - at.x) / (kCaptionW * dpi));
+        return fromRight == 0 ? HTCLOSE : fromRight == 1 ? HTMAXBUTTON : fromRight == 2 ? HTMINBUTTON : HTCAPTION;
+    }
+
+    void BuildTitleBar() {
+        const float dpi = GetDpiForWindow(hwnd) / 96.f;
+        gfx.SetScale(dpi);
+        titleBar = gfx.compositor().CreateContainerVisual();
+        titleBar.Scale({dpi, dpi, 1});
+        const wchar_t* glyphs[] = {L"\uE921", IsZoomed(hwnd) || fullscreen ? L"\uE923" : L"\uE922", L"\uE8BB"};
+        for (int i = 0; i < 3; ++i) {
+            captionHover[i] = gfx.compositor().CreateSpriteVisual();
+            captionHover[i].Size({kCaptionW, kTitleBar});
+            captionHover[i].Brush(gfx.compositor().CreateColorBrush(i == 2 ? Color{255, 196, 43, 28} : theme.track));
+            captionHover[i].Opacity(0);
+            captionGlyph[i] = Label({0, 0, kCaptionW, kTitleBar}, glyphs[i], Font::Chrome, theme.text, Align::Center);
+            Add(titleBar, captionHover[i]);
+            Add(titleBar, captionGlyph[i]);
+        }
+    }
+
+    void HoverCaption(int code) {
+        const int hot = CaptionIndex(code);
+        for (int i = 0; i < 3; ++i)
+            if (captionHover[i]) gfx.Move(captionHover[i], L"Opacity", i == hot ? 1.f : 0.f, 120);
+    }
+
+    // Fits the fixed 720x500 design into whatever the window is now, centred below the title bar.
+    void Layout() {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const float w = static_cast<float>(client.right), h = static_cast<float>(client.bottom);
+        if (w <= 0 || h <= 0) return;
+        const float dpi = GetDpiForWindow(hwnd) / 96.f;
+        const float top = kTitleBar * dpi;
+        const float zoom = std::clamp(std::min(w / (kWidth * dpi), (h - top) / (kHeight * dpi)), 1.f, 2.3f);
+        contentScale = dpi * zoom;
+        offsetX = std::floor((w - kWidth * contentScale) / 2);
+        offsetY = std::floor(top + (h - top - kHeight * contentScale) / 2);
+
+        background.Size({w, h});
+        glows.Scale({w / kWidth, h / kHeight, 1});
+        for (auto const& layer : {content, ringLayer, overlay.visual})
+            if (layer) Place(layer);
+        for (int i = 0; i < 3; ++i) {
+            const float x = w / dpi - (3 - i) * kCaptionW;
+            captionHover[i].Offset({x, 0, 0});
+            captionGlyph[i].Offset({x, 0, 0});
+        }
+        CoverWindow();
+    }
+
+    void Place(wuc::ContainerVisual const& layer) {
+        layer.Offset({offsetX, offsetY, 0});
+        layer.Scale({contentScale, contentScale, 1});
+    }
+
+    // The overlay's blur and tint live inside the scaled layer but must reach every window edge.
+    void CoverWindow() {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const float3 origin{-offsetX / contentScale, -offsetY / contentScale, 0};
+        const float2 size{client.right / contentScale, client.bottom / contentScale};
+        for (auto const& sprite : {blur, tint})
+            if (sprite) {
+                sprite.Offset(origin);
+                sprite.Size(size);
+            }
+    }
+
+    void Resized() {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const uint64_t size = static_cast<uint64_t>(client.right) << 32 | static_cast<uint32_t>(client.bottom);
+        if (size == builtSize || client.right <= 0) return;
+        const Page was = page;
+        Build();
+        if (was == Page::Settings) OpenSettings();
+        if (was == Page::Info) OpenInfo();
+    }
+
+    void ToggleFullscreen() {
+        fullscreen = !fullscreen;
+        if (fullscreen) {
+            placement.length = sizeof placement;
+            GetWindowPlacement(hwnd, &placement);
+            MONITORINFO monitor{sizeof monitor};
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+            const RECT r = monitor.rcMonitor;
+            SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+        } else {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_VISIBLE | WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME |
+                                                   WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+            SetWindowPlacement(hwnd, &placement);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        }
+    }
+
     LRESULT Message(UINT message, WPARAM wParam, LPARAM lParam) {
-        const float x = GET_X_LPARAM(lParam) / gfx.scale(), y = GET_Y_LPARAM(lParam) / gfx.scale();
+        const float x = (GET_X_LPARAM(lParam) - offsetX) / gfx.scale();
+        const float y = (GET_Y_LPARAM(lParam) - offsetY) / gfx.scale();
         const auto valid = [this](int i) { return i >= 0 && i < static_cast<int>(items().size()); };
         switch (message) {
             case WM_MOUSEMOVE: {
@@ -1156,11 +1343,17 @@ struct Window::Impl {
                 break;
             case WM_KEYDOWN:
                 if (capturing) Capture(wParam);
+                else if (wParam == VK_F11 || (wParam == VK_ESCAPE && fullscreen && page == Page::Home))
+                    ToggleFullscreen();
                 else Key(wParam);
                 return 0;
             case WM_SYSKEYDOWN:
                 if (capturing) {
                     Capture(wParam);
+                    return 0;
+                }
+                if (wParam == VK_F4) {
+                    host.exit();
                     return 0;
                 }
                 break;
@@ -1169,8 +1362,57 @@ struct Window::Impl {
                 if (wParam == kInfoTimer && page == Page::Info) UpdateInfo();
                 return 0;
             case WM_SIZE:
-                if (wParam == SIZE_MINIMIZED) host.minimized();
+                if (wParam == SIZE_MINIMIZED) {
+                    host.minimized();
+                    return 0;
+                }
+                if (!fullscreen) wasMaximized = wParam == SIZE_MAXIMIZED;
+                // Follow the drag cheaply; redraw crisp surfaces once the size settles.
+                if (sizing) Layout();
+                else Resized();
                 return 0;
+            case WM_ENTERSIZEMOVE: sizing = true; return 0;
+            case WM_EXITSIZEMOVE:
+                sizing = false;
+                Resized();
+                return 0;
+            case WM_GETMINMAXINFO: {
+                auto info_ = reinterpret_cast<MINMAXINFO*>(lParam);
+                const UINT dpi = GetDpiForWindow(hwnd);
+                info_->ptMinTrackSize = {MulDiv(static_cast<int>(kWidth), dpi, 96),
+                                         MulDiv(static_cast<int>(kHeight + kTitleBar), dpi, 96)};
+                return 0;
+            }
+            case WM_NCHITTEST: return NcHitTest({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            case WM_NCMOUSEMOVE: {
+                HoverCaption(static_cast<int>(wParam));
+                if (page == Page::Home) Magnify(-1, -1);
+                TRACKMOUSEEVENT track{sizeof track, TME_LEAVE | TME_NONCLIENT, hwnd, 0};
+                TrackMouseEvent(&track);
+                break;
+            }
+            case WM_NCMOUSELEAVE: HoverCaption(0); return 0;
+            case WM_NCLBUTTONDOWN:
+            case WM_NCLBUTTONDBLCLK:
+                if (CaptionIndex(static_cast<int>(wParam)) >= 0) {
+                    captionPressed = static_cast<int>(wParam);
+                    return 0;
+                }
+                break;
+            case WM_NCLBUTTONUP:
+                if (CaptionIndex(static_cast<int>(wParam)) >= 0) {
+                    const bool same = captionPressed == static_cast<int>(wParam);
+                    captionPressed = 0;
+                    if (!same) return 0;
+                    if (wParam == HTMINBUTTON) ShowWindow(hwnd, SW_MINIMIZE);
+                    if (wParam == HTMAXBUTTON) {
+                        if (fullscreen) ToggleFullscreen();
+                        else ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                    }
+                    if (wParam == HTCLOSE) host.exit();
+                    return 0;
+                }
+                break;
             case WM_KILLFOCUS: CancelCapture(); return 0;
             case WM_DPICHANGED: {
                 const auto& r = *reinterpret_cast<const RECT*>(lParam);
@@ -1195,6 +1437,16 @@ struct Window::Impl {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
         auto self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self && message == WM_NCCALCSIZE && wParam) {
+            // A maximized window overhangs the monitor by its frame: pull the client back in.
+            if (IsZoomed(hwnd) && !self->fullscreen) {
+                auto& rect = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0];
+                const UINT dpi = GetDpiForWindow(hwnd);
+                const int frame = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                InflateRect(&rect, -frame, -frame);
+            }
+            return 0;
+        }
         // Messages sent during creation arrive before the visual tree exists.
         if (self && self->root) return self->Message(message, wParam, lParam);
         return DefWindowProcW(hwnd, message, wParam, lParam);
@@ -1211,7 +1463,9 @@ Window::Window(Host& host) : impl_(std::make_unique<Impl>(host)) {
     wc.lpszClassName = kClass;
     RegisterClassExW(&wc);
 
-    constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    // A caption-less frame: WM_NCCALCSIZE gives us the whole window. No WS_SYSMENU, so DWM does
+    // not draw its own buttons over ours.
+    constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
     constexpr DWORD extended = WS_EX_NOREDIRECTIONBITMAP;
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -1222,16 +1476,18 @@ Window::Window(Host& host) : impl_(std::make_unique<Impl>(host)) {
     CreateWindowExW(extended, kClass, L"Sonaris", style, work.left, work.top, 100, 100, nullptr, nullptr, instance,
                     impl_.get());
     const UINT dpi = GetDpiForWindow(impl_->hwnd);
-    RECT r{0, 0, MulDiv(static_cast<int>(kWidth), dpi, 96), MulDiv(static_cast<int>(kHeight), dpi, 96)};
-    AdjustWindowRectExForDpi(&r, style, FALSE, extended, dpi);
-    const int w = r.right - r.left, h = r.bottom - r.top;
+    const int w = MulDiv(static_cast<int>(kWidth), dpi, 96);
+    const int h = MulDiv(static_cast<int>(kHeight + kTitleBar), dpi, 96);
     SetWindowPos(impl_->hwnd, nullptr, (work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2, w, h,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     const MARGINS margins{-1, -1, -1, -1};
     DwmExtendFrameIntoClientArea(impl_->hwnd, &margins);
+    const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
+    DwmSetWindowAttribute(impl_->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
 
     impl_->gfx.Attach(impl_->hwnd, dpi / 96.f);
     impl_->Build();
+    if (Impl::wasMaximized) ShowWindow(impl_->hwnd, SW_MAXIMIZE);
 }
 
 Window::~Window() {

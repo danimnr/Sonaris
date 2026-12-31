@@ -30,7 +30,7 @@ struct Rect {
     float2 Size() const { return {w, h}; }
 };
 
-enum class Font { Title, Body, BodyStrong, Caption, Icon, IconLarge, Section };
+enum class Font { Title, Body, BodyStrong, Caption, Icon, IconLarge, Section, Chrome };
 enum class Align { Left, Center, Right };
 
 // Text and images drawn once onto composition surfaces; everything that moves is a visual.
@@ -68,6 +68,7 @@ public:
     void SetScale(float scale) { scale_ = scale; }
 
     // Gaussian blur of whatever is behind the visual inside the window.
+    wuc::CompositionEffectBrush BlurBrush(float radius);
     wuc::SpriteVisual Blur(float2 size, float radius);
 
     void Move(wuc::CompositionObject const& target, std::wstring_view property, float value, int ms);
@@ -85,7 +86,7 @@ private:
     wuc::Desktop::DesktopWindowTarget target_{nullptr};
     wuc::CompositionGraphicsDevice device_{nullptr};
     winrt::com_ptr<IDWriteFactory> dwrite_;
-    winrt::com_ptr<IDWriteTextFormat> formats_[7][3];
+    winrt::com_ptr<IDWriteTextFormat> formats_[8][3];
     float scale_ = 1;
 };
 
