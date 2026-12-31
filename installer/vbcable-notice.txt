@@ -1,7 +1,7 @@
 VB-CABLE
 
 Sonaris usa VB-CABLE, un cable de audio virtual de VB-Audio Software, para entregar
-tu voz a Discord y otras aplicaciones. Este instalador lo instala solo si no lo tienes.
+tu voz a Discord y otras aplicaciones. Este instalador solo lo instala si marcas esa opción.
 
 VB-CABLE no forma parte de Sonaris ni está cubierto por su licencia MIT.
 

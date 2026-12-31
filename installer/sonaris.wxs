@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Single download. Sonaris needs nothing else; the unmodified VB-CABLE package travels along as an option. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Sonaris" Manufacturer="danimnr" Version="0.1.0" Language="3082"
+           UpgradeCode="6A1F7C52-3B8E-4E0B-9C55-50A4A2E3D1F7" Scope="perMachine">
+    <SummaryInformation Description="Sonaris" />
+    <MajorUpgrade DowngradeErrorMessage="Ya hay instalada una versión más reciente de Sonaris." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- VersionNT stops at Windows 8.1, so Windows 11 is told apart by its build number. -->
+    <Property Id="WINBUILD">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR WINBUILD &gt;= 22000" Message="Sonaris necesita Windows 11." />
+    <!-- Service name taken from VB-CABLE's INF. -->
+    <Property Id="CABLEPRESENT">
+      <RegistrySearch Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\VBAudioVACMME" Name="ImagePath" Type="raw" Bitness="always64" />
+    </Property>
+
+    <Icon Id="sonaris.ico" SourceFile="assets\sonaris.ico" />
+    <Property Id="ARPPRODUCTICON" Value="sonaris.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/danimnr/Sonaris" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Sonaris">
+        <Directory Id="CABLEFOLDER" Name="vbcable" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="Main" Title="Sonaris" Description="Monitorización de voz y modulador." AllowAbsent="no" ConfigurableDirectory="INSTALLFOLDER">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="SonarisExe" Source="build\Release\Sonaris.exe" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Source="LICENSE" Name="LICENSE.txt" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Source="installer\vbcable-notice.txt" />
+      </Component>
+      <Component Directory="CABLEFOLDER">
+        <File Id="CableSetup" Source="third_party\vbcable\package\VBCABLE_Setup_x64.exe" />
+      </Component>
+      <Files Directory="CABLEFOLDER" Include="..\third_party\vbcable\package\**">
+        <Exclude Files="..\third_party\vbcable\package\VBCABLE_Setup_x64.exe" />
+      </Files>
+      <Component Directory="ProgramMenuFolder">
+        <Shortcut Name="Sonaris" Target="[#SonarisExe]" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM" Key="Software\Sonaris" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+    <Feature Id="Desktop" Title="Acceso directo en el escritorio" Level="2">
+      <Component Directory="DesktopFolder">
+        <Shortcut Name="Sonaris" Target="[#SonarisExe]" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM" Key="Software\Sonaris" Name="Desktop" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+    <!-- Only the voice modulator needs it, so it is opt-in. It carries no files: it asks for VB-CABLE's own setup at the end. -->
+    <Feature Id="Cable" Title="Instalar VB-CABLE" Level="2"
+             Description="Solo para enviar la voz modificada a Discord y juegos. Al terminar se abre su instalador; después hay que reiniciar." />
+
+    <!-- Close a running copy so its executable can be replaced or removed. -->
+    <CustomAction Id="QuitSonaris" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]Sonaris.exe&quot; --quit" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="QuitSonaris" Before="InstallValidate" Condition="Installed OR WIX_UPGRADE_DETECTED" />
+    </InstallExecuteSequence>
+
+    <!-- ShellExecute runs in the user's session and lets VB-CABLE's setup request elevation itself. -->
+    <CustomAction Id="ShellOpen" BinaryRef="Wix4UtilCA_X64" DllEntry="WixShellExec" Impersonate="yes" Return="ignore" />
+
+    <ui:WixUI Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="build\license.rtf" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Abrir Sonaris" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <UI>
+      <!-- A freshly installed cable needs a restart, so Sonaris is not opened when VB-CABLE was chosen. -->
+      <Publish Dialog="ExitDialog" Control="Finish" Property="WixShellExecTarget" Value="[#CableSetup]" Order="1"
+               Condition="NOT Installed AND &amp;Cable=3 AND NOT CABLEPRESENT" />
+      <Publish Dialog="ExitDialog" Control="Finish" Property="WixShellExecTarget" Value="[#SonarisExe]" Order="2"
+               Condition="NOT Installed AND WIXUI_EXITDIALOGOPTIONALCHECKBOX=1 AND NOT (&amp;Cable=3 AND NOT CABLEPRESENT)" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="ShellOpen" Order="3" Condition="WixShellExecTarget" />
+    </UI>
+  </Package>
+</Wix>

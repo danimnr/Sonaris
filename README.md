@@ -30,7 +30,15 @@ Necesitas Windows 11 x64, Visual Studio con «Desarrollo para escritorio con C++
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
 
-El ejecutable queda en `build\Release\Sonaris.exe`. Con `-Installer` (requiere [Inno Setup 6](https://jrsoftware.org/isinfo.php)) descarga el paquete oficial de VB-CABLE, comprueba su SHA-256 y genera `dist\SonarisSetup.exe`. VB-CABLE es una casilla opcional del instalador.
+El ejecutable queda en `build\Release\Sonaris.exe`. Con `-Installer` descarga el paquete oficial de VB-CABLE, comprueba su SHA-256 y genera `dist\Sonaris.msi`. VB-CABLE es una característica opcional del instalador.
+
+El instalador requiere el SDK de .NET y WiX 5:
+
+```powershell
+dotnet tool install -g wix --version 5.0.2
+wix extension add -g WixToolset.UI.wixext/5.0.2
+wix extension add -g WixToolset.Util.wixext/5.0.2
+```
 
 ## Arquitectura
 

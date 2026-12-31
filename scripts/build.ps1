@@ -1,4 +1,4 @@
-# Builds Sonaris, runs the tests and, with -Installer, produces dist\SonarisSetup.exe.
+# Builds Sonaris, runs the tests and, with -Installer, produces dist\Sonaris.msi.
 param([switch]$Installer)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -27,8 +27,25 @@ if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha256) { throw "Unexpected 
 Remove-Item "$cache\package" -Recurse -Force -ErrorAction SilentlyContinue
 Expand-Archive $zip -DestinationPath "$cache\package" -Force
 
-$iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
-    Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $iscc) { throw 'Inno Setup 6 not found' }
-& $iscc "$root\installer\sonaris.iss"
-if ($LASTEXITCODE) { throw 'Installer build failed' }
+$localSdk = "$env:LOCALAPPDATA\Programs\dotnet-sdk"
+$wix = @((Get-Command wix -ErrorAction SilentlyContinue).Source, "$env:USERPROFILE\.dotnet\tools\wix.exe", "$localSdk\tools\wix.exe") |
+    Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if (-not $wix) { throw 'WiX 5 not found: dotnet tool install -g wix --version 5.0.2' }
+if (-not $env:DOTNET_ROOT -and (Test-Path "$localSdk\dotnet.exe")) { $env:DOTNET_ROOT = $localSdk }
+
+# The license page shows the MIT text and the VB-CABLE notice. RTF is ASCII, so escape the rest.
+$text = (Get-Content "$root\LICENSE", "$root\installer\vbcable-notice.txt" -Encoding UTF8) -join "`n"
+$body = -join ($text.ToCharArray() | ForEach-Object {
+    if ($_ -eq "`n") { "\par`n" }
+    elseif ('\{}'.Contains($_)) { "\$_" }
+    elseif ([int]$_ -gt 127) { "\u$([int]$_)?" }
+    else { $_ }
+})
+Set-Content "$root\build\license.rtf" "{\rtf1\ansi\deff0{\fonttbl{\f0 Segoe UI;}}\fs18 $body}" -Encoding Ascii
+
+Push-Location $root
+try {
+    & $wix build installer\sonaris.wxs -arch x64 -culture es-ES `
+        -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -pdbtype none -o dist\Sonaris.msi
+    if ($LASTEXITCODE) { throw 'Installer build failed' }
+} finally { Pop-Location }
